@@ -1,0 +1,30 @@
+# Local reference clones (kept locally, not tracked)
+references/
+
+# Model weights, repacked NVMe shards, and generated outputs
+weights/
+ckpt/
+outputs/
+runs/
+*.safetensors
+*.gguf
+*.pth
+*.pyt
+*.bin
+*.nvme_shard
+*.mp4
+*.wav
+
+# Python / build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+*.o
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.triton/
