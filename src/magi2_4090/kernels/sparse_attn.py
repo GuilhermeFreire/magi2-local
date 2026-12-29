@@ -2,59 +2,47 @@
 
 Designed specifically for MAGI-2 on RTX 4090 (SM89):
   - Native GQA 64:8 (H_q=64, H_kv=8, D=128) without duplicating K/V memory.
+  - 64-bit integer pointer arithmetic (`tl.int64`) for long 720p/10s-30s sequences.
+  - Per-KV-group chunked routing so peak routing score memory stays 8x smaller on long sequences.
   - Returns exact natural-log FP32 `lse` so MAGI-2's learned attention `sinks` and output `gate`
     remain mathematically exact via `_sink_gate_perm_kernel`.
-  - Sol-Attn mean-pooled block routing (`Q_bar @ K_bar^T` vs `diag - tau`) with:
-      * Always-dense local diagonal band around each query block
-      * Always-dense protection for ALL audio, text, and reference tokens (both as keys for all
-        queries AND as queries attending to the entire sequence)
-      * Register-level Triton prefix-sum compaction into dense `int16` active-block lists so the
-        sparse FlashAttention inner loop spends ZERO cycles on skipped blocks!
-  - Verified bit-close to cuDNN 9 dense attention when `tau = -1000.0` (100% density).
 """
 
 from __future__ import annotations
 
-import math
-import os
 from dataclasses import dataclass
-from typing import Optional, Tuple
-
-os.environ.setdefault(
-    "TRITON_CACHE_DIR",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".triton"),
-)
+from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
 
+from magi2_4090.kernels import ensure_writable_triton_cache
 from magi2_4090.kernels.ops import _sink_gate_perm_kernel
+
+ensure_writable_triton_cache()
 
 BLOCK_M = 128
 BLOCK_N = 64
 LOG2E = 1.4426950408889634
-LN2 = 0.6931471805599453
 
 
 @dataclass(frozen=True)
 class SparseAttnConfig:
-    mode: str = "dense"         # "dense" | "sol_conservative" | "sol_fast"
-    tau: float = 1.5            # Sol-Attn log2-score margin below local diagonal peak
-    local_radius: int = 2       # Always keep |m_blk - n_blk| <= local_radius (in 64-tok blocks)
-    first_dense_steps: int = 4  # Always keep early denoising steps 100% dense
+    mode: str = "dense"             # "dense" | "sol_conservative" | "sol_fast"
+    tau: float = 1.5                # Sol-Attn log2-score margin below local diagonal peak
+    local_radius: int = 2           # Always keep |m_blk - n_blk| <= local_radius (in 64-tok blocks)
+    first_dense_steps: int = 4      # Always keep early denoising steps 100% dense
     dense_boundary_layers: int = 2  # Always keep layers [0..1] and [38..39] 100% dense
-    min_seq_len: int = 16384    # Only activate sparse attention on long sequences (540p/720p)
+    min_seq_len: int = 16384        # Only activate sparse attention on long sequences (540p/720p)
 
     @classmethod
     def from_mode(cls, mode: str) -> "SparseAttnConfig":
         if mode == "dense":
             return cls(mode="dense")
         if mode == "sol_conservative":
-            # Higher recall (~45-55% density), ultra-safe quality
             return cls(mode="sol_conservative", tau=2.0, local_radius=3, first_dense_steps=5)
         if mode == "sol_fast":
-            # Sol-Attn target (~25-35% density on 720p), big speedup
             return cls(mode="sol_fast", tau=1.0, local_radius=2, first_dense_steps=4)
         raise ValueError(f"Unknown attn mode '{mode}' (expected dense, sol_conservative, sol_fast)")
 
@@ -88,12 +76,12 @@ def _mean_pool_blocks_kernel(
     BLOCK_S: tl.constexpr,
     D: tl.constexpr,
 ):
-    blk = tl.program_id(0)
-    h = tl.program_id(1)
+    blk = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     if blk >= n_blk:
         return
-    offs_s = blk * BLOCK_S + tl.arange(0, BLOCK_S)
-    offs_d = tl.arange(0, D)
+    offs_s = blk * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    offs_d = tl.arange(0, D).to(tl.int64)
     mask_s = offs_s < valid
     ptrs = X_ptr + h * stride_xh + offs_s[:, None] * stride_xs + offs_d[None, :]
     vals = tl.load(ptrs, mask=mask_s[:, None], other=0.0).to(tl.float32)
@@ -104,9 +92,9 @@ def _mean_pool_blocks_kernel(
 
 @triton.jit
 def _compact_route_mask_kernel(
-    Scores_ptr,   # [H_q, M_blk, N_blk] fp32 (already scaled by scale * log2(e))
-    Idx_ptr,      # [H_q, M_blk, N_blk] int16
-    Cnt_ptr,      # [H_q, M_blk] int32
+    Scores_ptr,   # [G, M_blk, N_blk] fp32 (already scaled by scale * log2(e))
+    Idx_ptr,      # [G, M_blk, N_blk] int16
+    Cnt_ptr,      # [G, M_blk] int32
     M_blk,
     N_blk,
     video_m_blk,  # Query blocks >= video_m_blk (audio/text/refs) attend densely to ALL keys
@@ -122,24 +110,22 @@ def _compact_route_mask_kernel(
     BLOCK_K: tl.constexpr,
 ):
     """Build compact list of active N-block indices for one (h, m_blk) row."""
-    m = tl.program_id(0)
-    h = tl.program_id(1)
+    m = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     if m >= M_blk:
         return
 
     s_row = Scores_ptr + h * stride_sh + m * stride_sm
     i_row = Idx_ptr + h * stride_ih + m * stride_im
 
-    # Non-video queries (audio/text/references) or forced dense (tau <= -100): keep all N_blk
     if m >= video_m_blk or tau <= -100.0:
         for k0 in range(0, N_blk, BLOCK_K):
-            ks = k0 + tl.arange(0, BLOCK_K)
+            ks = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
             km = ks < N_blk
             tl.store(i_row + ks, ks.to(tl.int16), mask=km)
         tl.store(Cnt_ptr + h * M_blk + m, N_blk)
         return
 
-    # Sol-Attn diagonal reference score (query block m spans N-blocks [m*ratio .. m*ratio + ratio - 1])
     ratio = BLOCK_M // BLOCK_N
     n_lo = m * ratio
     n_hi = n_lo + ratio - 1
@@ -153,10 +139,9 @@ def _compact_route_mask_kernel(
     )
     thresh = diag_ref - tau
 
-    # Stream through N_blk in chunks of BLOCK_K, compacting kept indices with prefix sum
-    out_pos = 0
+    out_pos = tl.full((), 0, dtype=tl.int64)
     for k0 in range(0, N_blk, BLOCK_K):
-        ks = k0 + tl.arange(0, BLOCK_K)
+        ks = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
         valid_k = ks < N_blk
         sc = tl.load(s_row + ks, mask=valid_k, other=-1.0e9)
         is_local = (ks >= n_lo - local_radius) & (ks <= n_hi + local_radius)
@@ -164,11 +149,11 @@ def _compact_route_mask_kernel(
         keep = valid_k & ((sc > thresh) | is_local | is_anchor)
 
         keep_i = keep.to(tl.int32)
-        offsets = out_pos + tl.cumsum(keep_i, axis=0) - 1
+        offsets = out_pos + tl.cumsum(keep_i, axis=0).to(tl.int64) - 1
         tl.store(i_row + offsets, ks.to(tl.int16), mask=keep)
-        out_pos += tl.sum(keep_i, axis=0)
+        out_pos += tl.sum(keep_i, axis=0).to(tl.int64)
 
-    tl.store(Cnt_ptr + h * M_blk + m, out_pos)
+    tl.store(Cnt_ptr + h * M_blk + m, out_pos.to(tl.int32))
 
 
 def build_sol_block_table(
@@ -179,12 +164,17 @@ def build_sol_block_table(
     tau: float = 1.5,
     local_radius: int = 2,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Compute Sol-Attn compact active block table: (active_idx [H_q, M_blk, N_blk] int16, active_cnt [H_q, M_blk] int32)."""
+    """Compute Sol-Attn compact active block table: (active_idx [H_q, M_blk, N_blk] int16, active_cnt [H_q, M_blk] int32).
+
+    Processes one KV group (`group` Q heads) at a time to keep transient routing score VRAM 8x lower on long videos.
+    """
     _, H_q, valid, D = q_bhsd.shape
     H_kv = k_bhsd.shape[1]
     group = H_q // H_kv
     M_blk = triton.cdiv(valid, BLOCK_M)
     N_blk = triton.cdiv(valid, BLOCK_N)
+    if N_blk > 32767:
+        raise ValueError(f"Sequence too long for int16 block table: N_blk={N_blk} > 32767")
     dev = q_bhsd.device
 
     q_bar = torch.empty((H_q, M_blk, D), dtype=torch.bfloat16, device=dev)
@@ -198,42 +188,41 @@ def build_sol_block_table(
         BLOCK_S=BLOCK_N, D=D, num_warps=4,
     )
 
-    # GQA batched matmul: [H_kv, group * M_blk, D] @ [H_kv, D, N_blk] -> [H_q, M_blk, N_blk]
     scale_log2 = (D**-0.5) * LOG2E
-    scores_bf16 = torch.bmm(
-        q_bar.view(H_kv, group * M_blk, D),
-        k_bar.transpose(1, 2),
-    ).view(H_q, M_blk, N_blk)
-    scores = scores_bf16.float().mul_(scale_log2)
-    del q_bar, k_bar, scores_bf16
-
     active_idx = torch.empty((H_q, M_blk, N_blk), dtype=torch.int16, device=dev)
     active_cnt = torch.empty((H_q, M_blk), dtype=torch.int32, device=dev)
-
-    # Protect all audio/text/reference tokens (>= video_tokens)
     video_m_blk = video_tokens // BLOCK_M
     video_n_blk = video_tokens // BLOCK_N
 
-    _compact_route_mask_kernel[(M_blk, H_q)](
-        scores,
-        active_idx,
-        active_cnt,
-        M_blk,
-        N_blk,
-        video_m_blk,
-        video_n_blk,
-        local_radius,
-        float(tau),
-        scores.stride(0),
-        scores.stride(1),
-        active_idx.stride(0),
-        active_idx.stride(1),
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        BLOCK_K=256,
-        num_warps=4,
-    )
-    del scores
+    # Chunk by KV head (only `group` Q heads of scores live in VRAM at once!)
+    for g in range(H_kv):
+        h0, h1 = g * group, (g + 1) * group
+        q_g = q_bar[h0:h1].reshape(group * M_blk, D)
+        scores_g = torch.mm(q_g, k_bar[g].t()).view(group, M_blk, N_blk).float().mul_(scale_log2)
+        idx_g = active_idx[h0:h1]
+        cnt_g = active_cnt[h0:h1]
+        _compact_route_mask_kernel[(M_blk, group)](
+            scores_g,
+            idx_g,
+            cnt_g,
+            M_blk,
+            N_blk,
+            video_m_blk,
+            video_n_blk,
+            local_radius,
+            float(tau),
+            scores_g.stride(0),
+            scores_g.stride(1),
+            idx_g.stride(0),
+            idx_g.stride(1),
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=256,
+            num_warps=4,
+        )
+        del scores_g
+
+    del q_bar, k_bar
     return active_idx, active_cnt
 
 
@@ -270,15 +259,14 @@ def _sparse_gqa_flash_fwd_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
-    m_blk = tl.program_id(0)
-    h_q = tl.program_id(1)
+    m_blk = tl.program_id(0).to(tl.int64)
+    h_q = tl.program_id(1).to(tl.int64)
     h_kv = h_q // GROUP_SIZE
 
-    offs_m = m_blk * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, HEAD_DIM)
+    offs_m = m_blk * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_d = tl.arange(0, HEAD_DIM).to(tl.int64)
     mask_m = offs_m < valid
 
-    # Load Q tile once into registers [BLOCK_M, HEAD_DIM]
     q_ptrs = Q_ptr + h_q * stride_qh + offs_m[:, None] * stride_qs + offs_d[None, :]
     q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
 
@@ -290,10 +278,10 @@ def _sparse_gqa_flash_fwd_kernel(
     idx_base = Idx_ptr + h_q * stride_ih + m_blk * stride_im
     k_base = K_ptr + h_kv * stride_kh
     v_base = V_ptr + h_kv * stride_vh
-    offs_n0 = tl.arange(0, BLOCK_N)
+    offs_n0 = tl.arange(0, BLOCK_N).to(tl.int64)
 
     for j in range(0, cnt):
-        n_blk = tl.load(idx_base + j).to(tl.int32)
+        n_blk = tl.load(idx_base + j).to(tl.int64)
         start_n = n_blk * BLOCK_N
         offs_n = start_n + offs_n0
         mask_n = offs_n < valid
@@ -344,9 +332,16 @@ def sparse_attention_with_sinks_and_gate_bhsd(
     H_kv = k_bhsd.shape[1]
     group = H_q // H_kv
     S = perm.shape[0]
+    dev = q_bhsd.device
+    dst = torch.empty((S, H_q * D), dtype=torch.bfloat16, device=dev)
+    if S == 0:
+        return (dst, 0.0) if return_density else dst
+    if valid == 0:
+        dst.zero_()
+        return (dst, 0.0) if return_density else dst
+
     M_blk = triton.cdiv(valid, BLOCK_M)
     N_blk = triton.cdiv(valid, BLOCK_N)
-    dev = q_bhsd.device
 
     active_idx, active_cnt = build_sol_block_table(
         q_bhsd, k_bhsd, video_tokens=video_tokens, tau=tau, local_radius=local_radius
@@ -388,21 +383,23 @@ def sparse_attention_with_sinks_and_gate_bhsd(
     density = float(active_cnt.float().mean().item() / max(N_blk, 1)) if return_density else None
     del active_idx, active_cnt
 
-    dst = torch.empty((S, H_q * D), dtype=torch.bfloat16, device=dev)
+    g_c = g_raw.contiguous()
+    sinks_c = sinks.contiguous()
+    perm_c = perm.contiguous()
     BLOCK_D = triton.next_power_of_2(D)
     _sink_gate_perm_kernel[(S, H_q)](
         out_bhsd[0],
         lse_2d,
-        sinks.contiguous(),
-        g_raw.contiguous(),
-        perm.contiguous(),
+        sinks_c,
+        g_c,
+        perm_c,
         dst,
         S,
         valid,
         out_bhsd.stride(1),
         out_bhsd.stride(2),
         lse_2d.stride(0),
-        g_raw.stride(0),
+        g_c.stride(0),
         dst.stride(0),
         D=D,
         BLOCK_D=BLOCK_D,

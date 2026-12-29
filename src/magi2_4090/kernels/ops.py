@@ -1,18 +1,20 @@
-"""Fused SM89 Triton kernels and cuDNN GQA attention-with-sinks for MAGI-2."""
+"""Fused SM89 Triton kernels and cuDNN GQA attention-with-sinks for MAGI-2.
+
+All row/head pointer offsets use 64-bit integer arithmetic (`tl.int64`) so long sequences
+(720p 10s–30s @ 25fps, >87K–680K tokens) never overflow 32-bit offsets.
+"""
 
 from __future__ import annotations
 
-import os
 from typing import Optional
-
-os.environ.setdefault(
-    "TRITON_CACHE_DIR",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".triton"),
-)
 
 import torch
 import triton
 import triton.language as tl
+
+from . import ensure_writable_triton_cache
+
+ensure_writable_triton_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -30,9 +32,9 @@ def _swiglu7_kernel(
     stride_out_m,
     BLOCK_F: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    col_blk = tl.program_id(1)
-    offs = col_blk * BLOCK_F + tl.arange(0, BLOCK_F)
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    offs = col_blk * BLOCK_F + tl.arange(0, BLOCK_F).to(tl.int64)
     mask = (row < M) & (offs < F_dim)
 
     base_in = GateUp_ptr + row * stride_in_m
@@ -48,10 +50,14 @@ def _swiglu7_kernel(
 def swiglu7_fused(gate_up: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Clamped SwiGLU matching magi2.swiglu7: [M, 2*F] -> [M, F] bf16."""
     assert gate_up.dim() == 2 and gate_up.shape[1] % 2 == 0
+    if gate_up.stride(-1) != 1:
+        gate_up = gate_up.contiguous()
     M, two_F = gate_up.shape
     F_dim = two_F // 2
     if out is None:
         out = torch.empty((M, F_dim), dtype=gate_up.dtype, device=gate_up.device)
+    else:
+        assert out.stride(-1) == 1
     if M == 0:
         return out
     if F_dim >= 2048:
@@ -96,10 +102,10 @@ def _rms_norm_kernel(
     eps: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     if row >= N_rows:
         return
-    offs = tl.arange(0, BLOCK_D)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     x = tl.load(X_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
     mean_sq = tl.sum(x * x, axis=0) / D
@@ -107,8 +113,7 @@ def _rms_norm_kernel(
     y = x * rstd
     if has_weight:
         if multi_mod:
-            # Map row to modality index 0, 1, or 2
-            m_idx = tl.where(row < s0, 0, tl.where(row < s0 + s1, 1, 2))
+            m_idx = tl.where(row < s0, 0, tl.where(row < s0 + s1, 1, 2)).to(tl.int64)
             w = tl.load(W_ptr + m_idx * D + offs, mask=mask, other=1.0).to(tl.float32)
         else:
             w = tl.load(W_ptr + offs, mask=mask, other=1.0).to(tl.float32)
@@ -117,6 +122,56 @@ def _rms_norm_kernel(
         tl.store(Y_ptr + row * stride_ym + offs, y, mask=mask)
     else:
         tl.store(Y_ptr + row * stride_ym + offs, y.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _rms_norm_tiled_kernel(
+    X_ptr,
+    W_ptr,
+    Y_ptr,
+    N_rows,
+    D: tl.constexpr,
+    stride_xm,
+    stride_ym,
+    s0,
+    s1,
+    has_weight: tl.constexpr,
+    multi_mod: tl.constexpr,
+    out_fp32: tl.constexpr,
+    eps: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """2-pass tiled RMSNorm for very wide rows (e.g. D=24576) to avoid SM89 register spilling."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= N_rows:
+        return
+    x_base = X_ptr + row * stride_xm
+    y_base = Y_ptr + row * stride_ym
+
+    sum_sq = 0.0
+    for c0 in range(0, D, BLOCK_D):
+        offs = c0 + tl.arange(0, BLOCK_D).to(tl.int64)
+        mask = offs < D
+        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
+        sum_sq += tl.sum(x * x, axis=0)
+    rstd = tl.rsqrt(sum_sq / D + eps)
+
+    m_idx = tl.where(row < s0, 0, tl.where(row < s0 + s1, 1, 2)).to(tl.int64)
+    for c0 in range(0, D, BLOCK_D):
+        offs = c0 + tl.arange(0, BLOCK_D).to(tl.int64)
+        mask = offs < D
+        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
+        y = x * rstd
+        if has_weight:
+            if multi_mod:
+                w = tl.load(W_ptr + m_idx * D + offs, mask=mask, other=1.0).to(tl.float32)
+            else:
+                w = tl.load(W_ptr + offs, mask=mask, other=1.0).to(tl.float32)
+            y = y * w
+        if out_fp32:
+            tl.store(y_base + offs, y, mask=mask)
+        else:
+            tl.store(y_base + offs, y.to(tl.bfloat16), mask=mask)
 
 
 def rms_norm_fused(
@@ -131,7 +186,6 @@ def rms_norm_fused(
     orig_shape = x.shape
     D = orig_shape[-1]
     if x.dim() == 3:
-        # [S, H, D] -> each row s has H heads sharing modality(s)
         S, H, _ = orig_shape
         x_2d = x.reshape(S * H, D).contiguous()
         eff_s0 = sizes[0] * H if len(sizes) >= 1 else S * H
@@ -147,27 +201,47 @@ def rms_norm_fused(
         return y_2d.view(orig_shape)
 
     has_weight = weight is not None
-    multi_mod = has_weight and (weight.numel() > D)
-    BLOCK_D = triton.next_power_of_2(D)
-    num_warps = 8 if BLOCK_D >= 4096 else (4 if BLOCK_D >= 1024 else 2)
+    w_c = weight.contiguous() if has_weight else x_2d
+    multi_mod = has_weight and (w_c.numel() > D)
 
-    _rms_norm_kernel[(N_rows,)](
-        x_2d,
-        weight if has_weight else x_2d,
-        y_2d,
-        N_rows,
-        D,
-        x_2d.stride(0),
-        y_2d.stride(0),
-        eff_s0,
-        eff_s1,
-        has_weight=has_weight,
-        multi_mod=multi_mod,
-        out_fp32=(target_dtype == torch.float32),
-        eps=eps,
-        BLOCK_D=BLOCK_D,
-        num_warps=num_warps,
-    )
+    if D > 8192:
+        _rms_norm_tiled_kernel[(N_rows,)](
+            x_2d,
+            w_c,
+            y_2d,
+            N_rows,
+            D,
+            x_2d.stride(0),
+            y_2d.stride(0),
+            eff_s0,
+            eff_s1,
+            has_weight=has_weight,
+            multi_mod=multi_mod,
+            out_fp32=(target_dtype == torch.float32),
+            eps=eps,
+            BLOCK_D=4096,
+            num_warps=8,
+        )
+    else:
+        BLOCK_D = triton.next_power_of_2(D)
+        num_warps = 8 if BLOCK_D >= 4096 else (4 if BLOCK_D >= 1024 else 2)
+        _rms_norm_kernel[(N_rows,)](
+            x_2d,
+            w_c,
+            y_2d,
+            N_rows,
+            D,
+            x_2d.stride(0),
+            y_2d.stride(0),
+            eff_s0,
+            eff_s1,
+            has_weight=has_weight,
+            multi_mod=multi_mod,
+            out_fp32=(target_dtype == torch.float32),
+            eps=eps,
+            BLOCK_D=BLOCK_D,
+            num_warps=num_warps,
+        )
     return y_2d.view(orig_shape)
 
 
@@ -187,21 +261,19 @@ def _mhc_sinkhorn_4x4_kernel(
     eps: tl.constexpr,
     SINKHORN_ITERS: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     if row >= T:
         return
     base = H_ptr + row * 24
 
-    # pre [4] and post [4]
-    i4 = tl.arange(0, 4)
+    i4 = tl.arange(0, 4).to(tl.int64)
     pre_v = tl.load(base + i4) + tl.load(Bias_ptr + i4)
     post_v = tl.load(base + 4 + i4) + tl.load(Bias_ptr + 4 + i4)
     tl.store(Pre_ptr + row * 4 + i4, tl.sigmoid(pre_v).to(tl.bfloat16))
     tl.store(Post_ptr + row * 4 + i4, (2.0 * tl.sigmoid(post_v)).to(tl.bfloat16))
 
-    # res [4, 4] softmax over last dim + 20 Sinkhorn iters in registers!
-    r = tl.arange(0, 4)[:, None]
-    c = tl.arange(0, 4)[None, :]
+    r = tl.arange(0, 4)[:, None].to(tl.int64)
+    c = tl.arange(0, 4)[None, :].to(tl.int64)
     idx16 = r * 4 + c
     logits = tl.load(base + 8 + idx16) + tl.load(Bias_ptr + 8 + idx16)
     row_max = tl.max(logits, axis=1)[:, None]
@@ -224,9 +296,9 @@ def _mhc_pre_mix_kernel(
     C,
     BLOCK_C: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    col_blk = tl.program_id(1)
-    offs = col_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    offs = col_blk * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
     mask = (row < T) & (offs < C)
 
     w0 = tl.load(Pre_ptr + row * 4 + 0).to(tl.float32)
@@ -234,14 +306,15 @@ def _mhc_pre_mix_kernel(
     w2 = tl.load(Pre_ptr + row * 4 + 2).to(tl.float32)
     w3 = tl.load(Pre_ptr + row * 4 + 3).to(tl.float32)
 
-    s_base = S_ptr + row * (4 * C) + offs
+    c64 = tl.full((), C, dtype=tl.int64)
+    s_base = S_ptr + row * (4 * c64) + offs
     acc = (
-        w0 * tl.load(s_base + 0 * C, mask=mask, other=0.0).to(tl.float32)
-        + w1 * tl.load(s_base + 1 * C, mask=mask, other=0.0).to(tl.float32)
-        + w2 * tl.load(s_base + 2 * C, mask=mask, other=0.0).to(tl.float32)
-        + w3 * tl.load(s_base + 3 * C, mask=mask, other=0.0).to(tl.float32)
+        w0 * tl.load(s_base + 0 * c64, mask=mask, other=0.0).to(tl.float32)
+        + w1 * tl.load(s_base + 1 * c64, mask=mask, other=0.0).to(tl.float32)
+        + w2 * tl.load(s_base + 2 * c64, mask=mask, other=0.0).to(tl.float32)
+        + w3 * tl.load(s_base + 3 * c64, mask=mask, other=0.0).to(tl.float32)
     )
-    tl.store(Out_ptr + row * C + offs, acc.to(tl.bfloat16), mask=mask)
+    tl.store(Out_ptr + row * c64 + offs, acc.to(tl.bfloat16), mask=mask)
 
 
 @triton.jit
@@ -255,21 +328,22 @@ def _mhc_post_mix_kernel(
     C,
     BLOCK_C: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    col_blk = tl.program_id(1)
-    offs = col_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    offs = col_blk * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
     mask = (row < T) & (offs < C)
 
-    s_base = S_ptr + row * (4 * C) + offs
-    s0 = tl.load(s_base + 0 * C, mask=mask, other=0.0).to(tl.float32)
-    s1 = tl.load(s_base + 1 * C, mask=mask, other=0.0).to(tl.float32)
-    s2 = tl.load(s_base + 2 * C, mask=mask, other=0.0).to(tl.float32)
-    s3 = tl.load(s_base + 3 * C, mask=mask, other=0.0).to(tl.float32)
-    b = tl.load(Branch_ptr + row * C + offs, mask=mask, other=0.0).to(tl.float32)
+    c64 = tl.full((), C, dtype=tl.int64)
+    s_base = S_ptr + row * (4 * c64) + offs
+    s0 = tl.load(s_base + 0 * c64, mask=mask, other=0.0).to(tl.float32)
+    s1 = tl.load(s_base + 1 * c64, mask=mask, other=0.0).to(tl.float32)
+    s2 = tl.load(s_base + 2 * c64, mask=mask, other=0.0).to(tl.float32)
+    s3 = tl.load(s_base + 3 * c64, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(Branch_ptr + row * c64 + offs, mask=mask, other=0.0).to(tl.float32)
 
     p_base = Post_ptr + row * 4
     r_base = Res_ptr + row * 16
-    o_base = Out_ptr + row * (4 * C) + offs
+    o_base = Out_ptr + row * (4 * c64) + offs
 
     for i in tl.static_range(4):
         pi = tl.load(p_base + i).to(tl.float32)
@@ -278,7 +352,7 @@ def _mhc_post_mix_kernel(
         r2 = tl.load(r_base + i * 4 + 2).to(tl.float32)
         r3 = tl.load(r_base + i * 4 + 3).to(tl.float32)
         val = r0 * s0 + r1 * s1 + r2 * s2 + r3 * s3 + pi * b
-        tl.store(o_base + i * C, val.to(tl.bfloat16), mask=mask)
+        tl.store(o_base + i * c64, val.to(tl.bfloat16), mask=mask)
 
 
 def mhc_pre_fused(
@@ -295,6 +369,8 @@ def mhc_pre_fused(
     h_post = torch.empty((T, 4), dtype=torch.bfloat16, device=s.device)
     h_res = torch.empty((T, 4, 4), dtype=torch.bfloat16, device=s.device)
     mixed = torch.empty((T, C), dtype=torch.bfloat16, device=s.device)
+    if T == 0:
+        return h_post, h_res, mixed
 
     _mhc_sinkhorn_4x4_kernel[(T,)](
         h_logits.contiguous(),
@@ -326,6 +402,8 @@ def mhc_post_fused(
     assert n == 4
     s_contig = s.contiguous()
     res_out = s_contig if in_place else torch.empty_like(s_contig)
+    if T == 0:
+        return res_out
     BLOCK_C = 512
     _mhc_post_mix_kernel[(T, triton.cdiv(C, BLOCK_C))](
         s_contig,
@@ -366,44 +444,36 @@ def _qk_norm_rope_to_bhsd_kernel(
     eps: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    s = tl.program_id(0)
-    h = tl.program_id(1)
+    s = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     if s >= valid:
         return
 
-    r = tl.load(InvPerm_ptr + s)
-    offs = tl.arange(0, BLOCK_D)
+    r = tl.load(InvPerm_ptr + s).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
 
     x_base = In_ptr + r * stride_in_r + h * D
     x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
 
-    # RMSNorm (fp32)
     mean_sq = tl.sum(x * x, axis=0) / D
     rstd = tl.rsqrt(mean_sq + eps)
     if multi_mod:
-        m_idx = tl.where(r < s0, 0, tl.where(r < s0 + s1, 1, 2))
+        m_idx = tl.where(r < s0, 0, tl.where(r < s0 + s1, 1, 2)).to(tl.int64)
         w = tl.load(W_ptr + m_idx * D + offs, mask=mask, other=1.0).to(tl.float32)
     else:
         w = tl.load(W_ptr + offs, mask=mask, other=1.0).to(tl.float32)
     xn = x * rstd * w
 
-    # Partial RoPE: rotate [0..HALF) with [HALF..2*HALF), keep [2*HALF..D) unchanged
-    # Compute paired index: for j < HALF -> partner is j + HALF; for HALF <= j < 2*HALF -> partner is j - HALF
-    # Use register-level loading of sin/cos + partner via shared/local gather or two half loads!
-    # Since D <= 128 and HALF <= 64, load x1/x2 cleanly via offsets:
-    # Actually simplest & fastest in Triton: store xn? No, compute with two half-length loads directly!
     out_base = Out_ptr + h * stride_out_h + s * stride_out_s
-    # Store unrotated tail [2*HALF..D) first if any, and rotated halves cleanly:
     tl.store(out_base + offs, xn.to(tl.bfloat16), mask=(offs >= 2 * HALF) & mask)
 
-    j = tl.arange(0, BLOCK_D // 2)
+    j = tl.arange(0, BLOCK_D // 2).to(tl.int64)
     hmask = j < HALF
-    # Re-read x1, x2 from In_ptr? Even better: compute x1, x2 directly with rstd & w!
     x1 = tl.load(x_base + j, mask=hmask, other=0.0).to(tl.float32) * rstd
     x2 = tl.load(x_base + HALF + j, mask=hmask, other=0.0).to(tl.float32) * rstd
     if multi_mod:
-        m_idx = tl.where(r < s0, 0, tl.where(r < s0 + s1, 1, 2))
+        m_idx = tl.where(r < s0, 0, tl.where(r < s0 + s1, 1, 2)).to(tl.int64)
         w1 = tl.load(W_ptr + m_idx * D + j, mask=hmask, other=1.0).to(tl.float32)
         w2 = tl.load(W_ptr + m_idx * D + HALF + j, mask=hmask, other=1.0).to(tl.float32)
     else:
@@ -433,28 +503,32 @@ def qk_norm_rope_to_bhsd(
     valid: int,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Fused QK RMSNorm + inv_perm + partial RoPE + [1, H, valid, D] layout for cuDNN SDPA.
+    """Fused QK RMSNorm + inv_perm + partial RoPE + [1, H, valid, D] layout for cuDNN SDPA."""
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    rope_c = rope.contiguous()
+    weight_c = weight.contiguous()
+    inv_perm_c = inv_perm.contiguous()
 
-    x_2d: [S, num_heads * head_dim] bf16 (may be a non-contiguous slice of qkv!)
-    Returns: [1, num_heads, valid, head_dim] contiguous bf16.
-    """
-    half = rope.shape[-1] // 2
+    half = rope_c.shape[-1] // 2
     out = torch.empty((1, num_heads, valid, head_dim), dtype=torch.bfloat16, device=x_2d.device)
-    multi_mod = weight.numel() > head_dim
+    if valid == 0:
+        return out
+    multi_mod = weight_c.numel() > head_dim
     s0 = sizes[0] if len(sizes) >= 1 else x_2d.shape[0]
     s1 = sizes[1] if len(sizes) >= 2 else 0
     BLOCK_D = triton.next_power_of_2(head_dim)
     _qk_norm_rope_to_bhsd_kernel[(valid, num_heads)](
         x_2d,
-        weight.contiguous(),
-        rope.contiguous(),
-        inv_perm.contiguous(),
+        weight_c,
+        rope_c,
+        inv_perm_c,
         out[0],
         valid,
         s0,
         s1,
         x_2d.stride(0),
-        rope.stride(0),
+        rope_c.stride(0),
         out.stride(1),
         out.stride(2),
         D=head_dim,
@@ -479,12 +553,12 @@ def _v_perm_to_bhsd_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    s = tl.program_id(0)
-    h = tl.program_id(1)
+    s = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     if s >= valid:
         return
-    r = tl.load(InvPerm_ptr + s)
-    offs = tl.arange(0, BLOCK_D)
+    r = tl.load(InvPerm_ptr + s).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     v = tl.load(V_ptr + r * stride_in_r + h * D + offs, mask=mask, other=0.0)
     tl.store(Out_ptr + h * stride_out_h + s * stride_out_s + offs, v, mask=mask)
@@ -497,7 +571,11 @@ def v_perm_to_bhsd(
     head_dim: int,
     valid: int,
 ) -> torch.Tensor:
+    if v_2d.stride(-1) != 1:
+        v_2d = v_2d.contiguous()
     out = torch.empty((1, num_heads, valid, head_dim), dtype=torch.bfloat16, device=v_2d.device)
+    if valid == 0:
+        return out
     BLOCK_D = triton.next_power_of_2(head_dim)
     _v_perm_to_bhsd_kernel[(valid, num_heads)](
         v_2d,
@@ -532,15 +610,15 @@ def _sink_gate_perm_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    r = tl.program_id(0)
-    h = tl.program_id(1)
+    r = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
     if r >= S:
         return
-    offs = tl.arange(0, BLOCK_D)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < D
     dst_base = Dst_ptr + r * stride_dst_r + h * D
 
-    s = tl.load(Perm_ptr + r)
+    s = tl.load(Perm_ptr + r).to(tl.int64)
     if s >= valid:
         tl.store(dst_base + offs, tl.zeros((BLOCK_D,), dtype=tl.bfloat16), mask=mask)
         return
@@ -550,10 +628,17 @@ def _sink_gate_perm_kernel(
     sink = tl.load(Sinks_ptr + h).to(tl.float32)
     g_raw = tl.load(Gate_ptr + r * stride_g_r + h).to(tl.float32)
 
-    # Match upstream rounding order: o_sink = (o * sigmoid(lse - sink)).to(bf16), then * sigmoid(g)
-    # In fp32 registers this is within 1 BF16 ULP and eliminates 3 full-tensor HBM round trips!
     scale = tl.sigmoid(lse - sink) * tl.sigmoid(g_raw)
     tl.store(dst_base + offs, (o * scale).to(tl.bfloat16), mask=mask)
+
+
+def _normalize_lse_2d(lse: torch.Tensor) -> torch.Tensor:
+    """Normalize cuDNN SDPA LSE output ([1, H, L, 1] or [1, H, L]) -> contiguous [H, L] fp32."""
+    if lse.ndim == 4:
+        return lse[0, :, :, 0].float().contiguous()
+    if lse.ndim == 3:
+        return lse[0].float().contiguous()
+    raise ValueError(f"Unexpected LSE shape from cuDNN SDPA: {tuple(lse.shape)}")
 
 
 def attention_with_sinks_and_gate_bhsd(
@@ -568,25 +653,35 @@ def attention_with_sinks_and_gate_bhsd(
     """Run cuDNN 9 GQA SDPA + fused (sink rescaling * output gate * permute -> [S, H*D] bf16)."""
     _, H, _, D = q_bhsd.shape
     S = perm.shape[0]
+    dst = torch.empty((S, H * D), dtype=torch.bfloat16, device=q_bhsd.device)
+    if S == 0:
+        return dst
+    if valid == 0:
+        dst.zero_()
+        return dst
+
     out_bhsd, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention(
         q_bhsd, k_bhsd, v_bhsd, None, True, 0.0, False, scale=D**-0.5
     )
-    lse_2d = lse[0, :, :, 0].contiguous()  # [H, valid] fp32
-    dst = torch.empty((S, H * D), dtype=torch.bfloat16, device=q_bhsd.device)
+    lse_2d = _normalize_lse_2d(lse)
+    g_c = g_raw.contiguous()
+    sinks_c = sinks.contiguous()
+    perm_c = perm.contiguous()
+
     BLOCK_D = triton.next_power_of_2(D)
     _sink_gate_perm_kernel[(S, H)](
         out_bhsd[0],
         lse_2d,
-        sinks.contiguous(),
-        g_raw.contiguous(),
-        perm.contiguous(),
+        sinks_c,
+        g_c,
+        perm_c,
         dst,
         S,
         valid,
         out_bhsd.stride(1),
         out_bhsd.stride(2),
         lse_2d.stride(0),
-        g_raw.stride(0),
+        g_c.stride(0),
         dst.stride(0),
         D=D,
         BLOCK_D=BLOCK_D,
@@ -608,7 +703,8 @@ def attention_with_sinks(
     Returns: [S, Hq, D] in bf16 (zeros on padding rows >= valid).
     """
     S, H, D = q.shape
-    # cuDNN SDPA expects [B, H, L, D]
+    if S == 0 or valid == 0:
+        return torch.zeros((S, H, D), dtype=q.dtype, device=q.device)
     qv = q[:valid].transpose(0, 1).unsqueeze(0).contiguous()
     kv = k[:valid].transpose(0, 1).unsqueeze(0).contiguous()
     vv = v[:valid].transpose(0, 1).unsqueeze(0).contiguous()
@@ -616,8 +712,8 @@ def attention_with_sinks(
     out_bhsd, lse, *_ = torch.ops.aten._scaled_dot_product_cudnn_attention(
         qv, kv, vv, None, True, 0.0, False, scale=D**-0.5
     )
-    # lse: [1, H, valid, 1] fp32; sinks: [H] fp32
-    weight = torch.sigmoid(lse.float() - sinks.float().view(1, H, 1, 1))
+    lse_2d = _normalize_lse_2d(lse)  # [H, valid]
+    weight = torch.sigmoid(lse_2d - sinks.float().view(H, 1)).view(1, H, valid, 1)
     out_valid = (out_bhsd.float() * weight).to(q.dtype)[0].transpose(0, 1).contiguous()
     if valid == S:
         return out_valid

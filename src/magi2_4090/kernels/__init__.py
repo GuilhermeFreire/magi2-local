@@ -1,29 +1,29 @@
-from .moe_grouped import MoEScratchpad, run_moe_head_bf16, run_moe_head_nvfp4
-from .nvfp4 import quantize_bf16_to_nvfp4, unpack_nvfp4_linear, unswizzle_cute_scales
-from .ops import (
-    attention_with_sinks,
-    attention_with_sinks_and_gate_bhsd,
-    mhc_post_fused,
-    mhc_pre_fused,
-    qk_norm_rope_to_bhsd,
-    rms_norm_fused,
-    swiglu7_fused,
-    v_perm_to_bhsd,
-)
+"""SM89 Triton kernels for MAGI-2 (NVFP4 unpack, fused ops, grouped MoE, Sol-Attn)."""
 
-__all__ = [
-    "MoEScratchpad",
-    "run_moe_head_bf16",
-    "run_moe_head_nvfp4",
-    "quantize_bf16_to_nvfp4",
-    "unpack_nvfp4_linear",
-    "unswizzle_cute_scales",
-    "attention_with_sinks",
-    "attention_with_sinks_and_gate_bhsd",
-    "mhc_post_fused",
-    "mhc_pre_fused",
-    "qk_norm_rope_to_bhsd",
-    "rms_norm_fused",
-    "swiglu7_fused",
-    "v_perm_to_bhsd",
-]
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+
+
+def ensure_writable_triton_cache() -> None:
+    """Use Triton's default ~/.triton cache unless unwritable (e.g. sandbox), falling back to a 0700 user temp dir."""
+    if os.environ.get("TRITON_CACHE_DIR"):
+        return
+    default_dir = Path.home() / ".triton" / "cache"
+    try:
+        default_dir.mkdir(parents=True, exist_ok=True)
+        probe = default_dir / f".probe_{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return
+    except OSError:
+        pass
+    fallback = Path(tempfile.gettempdir()) / f"triton_cache_{os.getuid()}"
+    fallback.mkdir(parents=True, exist_ok=True)
+    os.chmod(fallback, 0o700)
+    os.environ["TRITON_CACHE_DIR"] = str(fallback)
+
+
+ensure_writable_triton_cache()
