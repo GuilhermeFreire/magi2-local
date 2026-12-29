@@ -93,7 +93,7 @@ class NonExpertRunner:
             self.moe_layer = TransformerLayer(cfg, layer_idx=cfg.moe_config.moe_layers[0], allocate_bf16_experts=False)
 
         self.pre_adapter.to_empty(device="cpu")
-        self.pre_adapter.reset_buffers()
+        self.pre_adapter.rope.reset_buffers()
         self.post_adapter.to_empty(device="cpu")
 
         # Load adapters (~40 MB)
@@ -143,9 +143,14 @@ class NonExpertRunner:
 
     @staticmethod
     def _bind(mod: nn.Module, tensors: Dict[str, torch.Tensor]) -> None:
-        for name, t in [*mod.named_parameters(), *mod.named_buffers()]:
-            if name in tensors:
-                t.data = tensors[name]
+        param_names = set(name for name, _ in mod.named_parameters())
+        for name, t in tensors.items():
+            parent_name, _, attr = name.rpartition(".")
+            parent = mod.get_submodule(parent_name) if parent_name else mod
+            if name in param_names:
+                setattr(parent, attr, nn.Parameter(t, requires_grad=False))
+            else:
+                parent.register_buffer(attr, t)
 
     def prefetch_layer_ssd(self, layer_idx: int) -> None:
         if layer_idx in self._ram_layers or layer_idx in self._inflight_ssd:
