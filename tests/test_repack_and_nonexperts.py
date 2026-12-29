@@ -144,7 +144,35 @@ def test_non_expert_runner_ram_and_ssd_modes():
             assert torch.equal(got_p.cpu(), ref_p.cpu()), f"Mismatch on moe layer 1 {name}"
         runner.release_moe_slot(0)
         runner.close()
-    print("  [BIT-EXACT NonExpertRunner SSD-streamed + RAM-pinned weights] PASS")
+
+        # Also verify RAM-pinned consecutive dense layers have ZERO cross-stream overwrite race
+        runner_ram = NonExpertRunner(cfg, ne_dir, device="cuda", ram_budget_gib=1.0)
+        assert len(runner_ram._ram_layers) == 4
+        from magi2_4090.model.magi2 import ForwardContext
+        S = 128
+        x = torch.randn((S, 4 * 256), dtype=torch.bfloat16, device="cuda")
+        modality = torch.zeros(S, dtype=torch.long, device="cuda")
+        rope = torch.zeros((S, 64), dtype=torch.float32, device="cuda")
+        ctx = ForwardContext(modality, S)
+
+        # Reference with explicit syncs between dense layer 0 and dense layer 3
+        ref.to("cuda")
+        with torch.no_grad():
+            h_ref = ref.block.layers[0](x.clone(), rope, ctx)
+            h_ref = ref.block.layers[3](h_ref, rope, ctx)
+        ref.to("cpu")
+
+        # Async consecutive load_dense_layer(0) -> forward -> load_dense_layer(3) -> forward
+        with torch.no_grad():
+            h = x.clone()
+            d0 = runner_ram.load_dense_layer(0)
+            h = d0(h, rope, ctx)
+            d3 = runner_ram.load_dense_layer(3)
+            h = d3(h, rope, ctx)
+        torch.cuda.synchronize()
+        assert (h.float() - h_ref.float()).abs().max().item() < 1e-3, "Dense layer stream race detected!"
+        runner_ram.close()
+    print("  [BIT-EXACT NonExpertRunner SSD-streamed + RAM-pinned + consecutive dense race-free] PASS")
 
 
 if __name__ == "__main__":

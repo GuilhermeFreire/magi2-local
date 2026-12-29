@@ -192,10 +192,13 @@ class NonExpertRunner:
 
     def load_dense_layer(self, layer_idx: int) -> TransformerLayer:
         host = self._get_host_layer(layer_idx)
+        cur = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self._h2d_stream):
+            # Do not overwrite _dense_gpu while the previous dense layer is still executing on `cur`!
+            self._h2d_stream.wait_stream(cur)
             for name, h in host.items():
                 self._dense_gpu[name].copy_(h, non_blocking=True)
-        torch.cuda.current_stream(self.device).wait_stream(self._h2d_stream)
+        cur.wait_stream(self._h2d_stream)
         if layer_idx not in self._ram_layers:
             self._h2d_stream.synchronize()
         self._bind(self.dense_layer, self._dense_gpu)
