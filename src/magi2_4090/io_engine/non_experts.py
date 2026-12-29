@@ -110,6 +110,7 @@ class NonExpertRunner:
         self._h2d_stream = torch.cuda.Stream(device=self.device)
         self._moe_h2d_events = [torch.cuda.Event(), torch.cuda.Event()]
         self._moe_comp_events = [torch.cuda.Event(), torch.cuda.Event()]
+        self._active_host: list[Optional[Dict[str, torch.Tensor]]] = [None, None]
 
         # Pin as many layers in host RAM as fit within ram_budget_gib (prioritizing dense layers first!)
         self._ram_layers: Dict[int, Dict[str, torch.Tensor]] = {}
@@ -168,16 +169,16 @@ class NonExpertRunner:
         return self._inflight_ssd.pop(layer_idx).result()
 
     def begin_moe_h2d(self, layer_idx: int, slot: int) -> None:
+        # Ensure previous H2D on this slot has completed before releasing its temporary host buffers
+        self._moe_h2d_events[slot].synchronize()
         host = self._get_host_layer(layer_idx)
+        self._active_host[slot] = None if layer_idx in self._ram_layers else host
         gpu = self._moe_gpu_ring[slot]
         with torch.cuda.stream(self._h2d_stream):
             self._h2d_stream.wait_event(self._moe_comp_events[slot])
             for name, h in host.items():
                 gpu[name].copy_(h, non_blocking=True)
             self._moe_h2d_events[slot].record(self._h2d_stream)
-        # Keep non-RAM host dict alive until H2D finishes if not pinned
-        if layer_idx not in self._ram_layers:
-            self._h2d_stream.synchronize()
 
     def bind_moe_layer(self, layer_idx: int, slot: int) -> TransformerLayer:
         torch.cuda.current_stream(self.device).wait_event(self._moe_h2d_events[slot])
@@ -203,6 +204,7 @@ class NonExpertRunner:
 
     def close(self) -> None:
         self._pool.shutdown(wait=True)
+        self._active_host = [None, None]
         self._ram_layers.clear()
         self._dense_gpu.clear()
         self._moe_gpu_ring.clear()

@@ -88,7 +88,7 @@ def _find(ids: list[int], needle: list[int], after: int = 0) -> int:
 
 
 class _ShardWeightReader:
-    """Keeps safetensors handles open and loads requested sub-module weights directly onto GPU."""
+    """Streams sub-module weights from safetensors shards onto GPU while evicting finished shards from page cache."""
 
     def __init__(self, model_dir: Path) -> None:
         self.model_dir = model_dir
@@ -100,11 +100,37 @@ class _ShardWeightReader:
             with safe_open(str(single), framework="pt", device="cpu") as f:
                 self.weight_map = {k: "model.safetensors" for k in f.keys()}
         self._handles: Dict[str, Any] = {}
+        self._shard_max_layer: Dict[str, int] = {}
+        for k, shard in self.weight_map.items():
+            # Track the highest decoder layer index (<= FEATURE_LAYER) stored in each shard
+            marker = "language_model.layers."
+            pos = k.find(marker)
+            if pos != -1:
+                rest = k[pos + len(marker) :]
+                idx_str = rest.split(".", 1)[0]
+                if idx_str.isdigit():
+                    layer_i = int(idx_str)
+                    if layer_i <= FEATURE_LAYER:
+                        self._shard_max_layer[shard] = max(self._shard_max_layer.get(shard, -1), layer_i)
 
     def _get_handle(self, shard_name: str):
         if shard_name not in self._handles:
             self._handles[shard_name] = safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu")
         return self._handles[shard_name]
+
+    def evict_shard(self, shard_name: str) -> None:
+        self._handles.pop(shard_name, None)
+        try:
+            fd = os.open(str(self.model_dir / shard_name), os.O_RDONLY)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(fd)
+        except OSError:
+            pass
+
+    def evict_completed_up_to(self, layer_idx: int) -> None:
+        for shard_name in list(self._handles.keys()):
+            if self._shard_max_layer.get(shard_name, -1) <= layer_idx:
+                self.evict_shard(shard_name)
 
     def load_module_to_device(
         self, module: torch.nn.Module, ckpt_prefix: str, device: torch.device, dtype: torch.dtype = torch.bfloat16
@@ -120,19 +146,20 @@ class _ShardWeightReader:
                     break
 
         for shard_name, items in by_shard.items():
-            h = self._get_handle(shard_name)
-            for local_name, ckpt_key, is_param in items:
-                t = h.get_tensor(ckpt_key)
-                if t.is_floating_point():
-                    t = t.to(device=device, dtype=dtype, non_blocking=True)
-                else:
-                    t = t.to(device=device, non_blocking=True)
-                parent_name, _, attr = local_name.rpartition(".")
-                parent = module.get_submodule(parent_name) if parent_name else module
-                if is_param:
-                    setattr(parent, attr, torch.nn.Parameter(t, requires_grad=False))
-                else:
-                    parent.register_buffer(attr, t, persistent=False)
+            with safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu") as h:
+                for local_name, ckpt_key, is_param in items:
+                    t = h.get_tensor(ckpt_key)
+                    if t.is_floating_point():
+                        t = t.to(device=device, dtype=dtype, non_blocking=True)
+                    else:
+                        t = t.to(device=device, non_blocking=True)
+                    parent_name, _, attr = local_name.rpartition(".")
+                    parent = module.get_submodule(parent_name) if parent_name else module
+                    if is_param:
+                        setattr(parent, attr, torch.nn.Parameter(t, requires_grad=False))
+                    else:
+                        parent.register_buffer(attr, t, persistent=False)
+            self._handles[shard_name] = True
 
     @staticmethod
     def release_module(module: torch.nn.Module) -> None:
@@ -147,14 +174,8 @@ class _ShardWeightReader:
                 parent.register_buffer(attr, torch.empty(b.shape, dtype=b.dtype, device="meta"), persistent=False)
 
     def close(self) -> None:
-        self._handles.clear()
         for shard_name in set(self.weight_map.values()):
-            try:
-                fd = os.open(str(self.model_dir / shard_name), os.O_RDONLY)
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                os.close(fd)
-            except OSError:
-                pass
+            self.evict_shard(shard_name)
 
 
 class StreamingQwen35TextEncoder:
@@ -271,8 +292,9 @@ class StreamingQwen35TextEncoder:
             if has_vision:
                 # Re-initialize non-persistent rotary buffers on visual encoder then load weights
                 if hasattr(model.visual, "rotary_pos_emb"):
-                    head_dim = config.vision_config.hidden_size // config.vision_config.num_heads
-                    model.visual.rotary_pos_emb = model.visual.rotary_pos_emb.__class__(head_dim // 2).to(self.device)
+                    model.visual.rotary_pos_emb = model.visual.rotary_pos_emb.__class__(config.vision_config).to(
+                        self.device
+                    )
                 reader.load_module_to_device(model.visual, "visual", self.device)
                 for kind, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
                     if key not in inputs:
@@ -288,6 +310,7 @@ class StreamingQwen35TextEncoder:
                         features = getattr(model, f"get_{kind}_features")(pixels.to(self.device), grid, return_dict=True)
                         embeds[0, at] = features.pooler_output[0].to(embeds.dtype)
                 reader.release_module(model.visual)
+                reader.evict_completed_up_to(-1)
                 torch.cuda.empty_cache()
 
             positions = model.compute_3d_position_ids(
@@ -315,6 +338,7 @@ class StreamingQwen35TextEncoder:
                 def _make_post(i):
                     def _post(mod, args, out):
                         reader.release_module(mod)
+                        reader.evict_completed_up_to(i)
                         if i == FEATURE_LAYER:
                             h = out[0] if isinstance(out, tuple) else out
                             raise _EarlyStop(h.detach())
