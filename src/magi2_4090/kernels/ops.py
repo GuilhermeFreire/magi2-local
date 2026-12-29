@@ -54,7 +54,12 @@ def swiglu7_fused(gate_up: torch.Tensor, out: Optional[torch.Tensor] = None) -> 
         out = torch.empty((M, F_dim), dtype=gate_up.dtype, device=gate_up.device)
     if M == 0:
         return out
-    BLOCK_F = 512 if F_dim >= 512 else 256
+    if F_dim >= 2048:
+        BLOCK_F, num_warps = 2048, 8
+    elif F_dim >= 1024:
+        BLOCK_F, num_warps = 1024, 4
+    else:
+        BLOCK_F, num_warps = 256, 4
     grid = (M, triton.cdiv(F_dim, BLOCK_F))
     _swiglu7_kernel[grid](
         gate_up,
@@ -64,7 +69,7 @@ def swiglu7_fused(gate_up: torch.Tensor, out: Optional[torch.Tensor] = None) -> 
         gate_up.stride(0),
         out.stride(0),
         BLOCK_F=BLOCK_F,
-        num_warps=4,
+        num_warps=num_warps,
     )
     return out
 

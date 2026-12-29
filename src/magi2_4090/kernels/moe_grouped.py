@@ -1,15 +1,96 @@
-"""Grouped MultiHeadMoE execution on RTX 4090 (SM89) using Triton NVFP4 unpack + torch._grouped_mm."""
+"""Grouped MultiHeadMoE execution on RTX 4090 (SM89) using Triton NVFP4 unpack + torch._grouped_mm
++ zero-atomic deterministic Triton gather-reduce.
+"""
 
 from __future__ import annotations
 
+import os
+from typing import Optional
+
+os.environ.setdefault(
+    "TRITON_CACHE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".triton"),
+)
+
 import torch
+import triton
+import triton.language as tl
 
 from .nvfp4 import unpack_nvfp4_linear
 from .ops import swiglu7_fused
 
 
+@triton.jit
+def _moe_gather_reduce_kernel(
+    YSorted_ptr,   # [S * top_k, D] bf16
+    InvOrder_ptr,  # [S * top_k] int32/int64  (flat_pos = s*top_k + k -> sorted_pos)
+    Probs_ptr,     # [S, top_k] fp32
+    Out_ptr,       # [S, D] bf16
+    S,
+    stride_y_r,
+    stride_p_s,
+    stride_o_s,
+    D: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    s = tl.program_id(0)
+    if s >= S:
+        return
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < D
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    inv_base = InvOrder_ptr + s * TOP_K
+    p_base = Probs_ptr + s * stride_p_s
+
+    for k in tl.static_range(TOP_K):
+        sorted_pos = tl.load(inv_base + k)
+        w = tl.load(p_base + k).to(tl.float32)
+        y = tl.load(YSorted_ptr + sorted_pos * stride_y_r + offs, mask=mask, other=0.0).to(tl.float32)
+        acc += w * y
+
+    tl.store(Out_ptr + s * stride_o_s + offs, acc.to(tl.bfloat16), mask=mask)
+
+
+def moe_gather_reduce(
+    y_sorted: torch.Tensor,
+    inv_order: torch.Tensor,
+    probs_h: torch.Tensor,
+) -> torch.Tensor:
+    """Deterministic, zero-atomic weighted reduction over top_k routed expert outputs.
+
+    y_sorted:  [S * top_k, d_head] bf16
+    inv_order: [S * top_k] int64
+    probs_h:   [S, top_k] fp32
+    Returns:   [S, d_head] bf16
+    """
+    S, top_k = probs_h.shape
+    D = y_sorted.shape[1]
+    out = torch.empty((S, D), dtype=y_sorted.dtype, device=y_sorted.device)
+    BLOCK_D = triton.next_power_of_2(D)
+    num_warps = 4 if BLOCK_D >= 256 else 2
+    _moe_gather_reduce_kernel[(S,)](
+        y_sorted,
+        inv_order,
+        probs_h.contiguous(),
+        out,
+        S,
+        y_sorted.stride(0),
+        probs_h.stride(0),
+        out.stride(0),
+        D=D,
+        TOP_K=top_k,
+        BLOCK_D=BLOCK_D,
+        num_warps=num_warps,
+    )
+    return out
+
+
 class MoEScratchpad:
-    """Reusable BF16 scratch buffers for unpacking E_batch experts at a time (~201 MiB for E_batch=32)."""
+    """Reusable BF16 scratch buffers for unpacking E_batch experts (~201 MiB for E_batch=32)
+    plus a lazily-sized y_sorted buffer (~253 MiB at 540p) for zero-atomic gather-reduce.
+    """
 
     def __init__(
         self,
@@ -24,6 +105,16 @@ class MoEScratchpad:
         self.device = torch.device(device)
         self.w_gu = torch.empty((e_batch, 2 * d_expert, d_head), dtype=torch.bfloat16, device=self.device)
         self.w_dn = torch.empty((e_batch, d_head, d_expert), dtype=torch.bfloat16, device=self.device)
+        self._y_sorted: Optional[torch.Tensor] = None
+        self._inv_order: Optional[torch.Tensor] = None
+        self._arange: Optional[torch.Tensor] = None
+
+    def get_routing_buffers(self, total_routed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._y_sorted is None or self._y_sorted.shape[0] < total_routed:
+            self._y_sorted = torch.empty((total_routed, self.d_head), dtype=torch.bfloat16, device=self.device)
+            self._inv_order = torch.empty((total_routed,), dtype=torch.int64, device=self.device)
+            self._arange = torch.arange(total_routed, dtype=torch.int64, device=self.device)
+        return self._y_sorted[:total_routed], self._inv_order[:total_routed], self._arange[:total_routed]
 
 
 def _run_grouped_chunk(
@@ -32,14 +123,7 @@ def _run_grouped_chunk(
     w_dn: torch.Tensor,
     counts_chunk: torch.Tensor,
 ) -> torch.Tensor:
-    """Execute SwiGLU MLP on a chunk of E_c experts using torch._grouped_mm.
-
-    x_chunk: [M_chunk, d_head] bf16 (sorted by expert within chunk)
-    w_gu:    [E_c, 2*d_expert, d_head] bf16
-    w_dn:    [E_c, d_head, d_expert] bf16
-    counts_chunk: [E_c] int64 token counts per expert in this chunk
-    """
-    # Compact out zero-count experts so torch._grouped_mm never sees empty groups
+    """Execute SwiGLU MLP on a chunk of E_c experts using torch._grouped_mm."""
     nonzero = counts_chunk > 0
     if not nonzero.all():
         active_idx = nonzero.nonzero(as_tuple=False).squeeze(1)
@@ -50,7 +134,6 @@ def _run_grouped_chunk(
         counts_chunk = counts_chunk.index_select(0, active_idx)
 
     offs = counts_chunk.cumsum(0, dtype=torch.int32)
-    # _grouped_mm: [M, K] @ [G, K, N] -> [M, N]
     gu = torch._grouped_mm(x_chunk, w_gu.transpose(1, 2), offs=offs)
     hid = swiglu7_fused(gu)
     del gu
@@ -68,23 +151,21 @@ def run_moe_head_nvfp4(
     scratch: MoEScratchpad,
     inv_global_gain: float = 1.0 / 1024.0,
 ) -> torch.Tensor:
-    """Run one MAGI-2 MoE head (256 NVFP4 experts) on x_h [S, d_head] bf16 -> [S, d_head] bf16.
-
-    Processes experts in batches of `scratch.e_batch` (default 32), keeping peak intermediate
-    VRAM tiny (~200 MiB weights + 1/8th of routed token activations).
-    """
+    """Run one MAGI-2 MoE head (256 NVFP4 experts) on x_h [S, d_head] bf16 -> [S, d_head] bf16."""
     S, d_head = x_h.shape
     num_experts = gu_q.shape[0]
     top_k = ids_h.shape[1]
+    total_routed = S * top_k
 
     flat_ids = ids_h.reshape(-1)
     order = torch.argsort(flat_ids, stable=True)
     tokens = order // top_k
-    weights = probs_h.reshape(-1).index_select(0, order).float()
     counts = torch.bincount(flat_ids, minlength=num_experts)
     counts_cpu = counts.cpu().tolist()
 
-    out = torch.zeros((S, d_head), dtype=torch.float32, device=x_h.device)
+    y_sorted, inv_order, arange_idx = scratch.get_routing_buffers(total_routed)
+    inv_order.scatter_(0, order, arange_idx)
+
     e_batch = scratch.e_batch
     tok_start = 0
 
@@ -97,7 +178,6 @@ def run_moe_head_nvfp4(
 
         tok_end = tok_start + m_chunk
         chunk_tokens = tokens[tok_start:tok_end]
-        chunk_weights = weights[tok_start:tok_end]
         x_chunk = x_h.index_select(0, chunk_tokens)
 
         w_gu = scratch.w_gu[:ec]
@@ -106,10 +186,10 @@ def run_moe_head_nvfp4(
         unpack_nvfp4_linear(dn_q[e0:e1].contiguous(), dn_s[e0:e1].contiguous(), w_dn, inv_global_gain)
 
         y_chunk = _run_grouped_chunk(x_chunk, w_gu, w_dn, counts[e0:e1])
-        out.index_add_(0, chunk_tokens, y_chunk.float() * chunk_weights.unsqueeze(1))
+        y_sorted[tok_start:tok_end].copy_(y_chunk)
         tok_start = tok_end
 
-    return out.to(x_h.dtype)
+    return moe_gather_reduce(y_sorted, inv_order, probs_h)
 
 
 def run_moe_head_bf16(
@@ -120,21 +200,23 @@ def run_moe_head_bf16(
     w_down_h: torch.Tensor,
     e_batch: int = 32,
 ) -> torch.Tensor:
-    """Same grouped execution path directly on BF16 expert weights (for exact parity tests)."""
+    """Same grouped + deterministic gather-reduce path directly on BF16 expert weights."""
     S, d_head = x_h.shape
     num_experts = w_gate_up_h.shape[0]
     top_k = ids_h.shape[1]
+    total_routed = S * top_k
 
     flat_ids = ids_h.reshape(-1)
     order = torch.argsort(flat_ids, stable=True)
     tokens = order // top_k
-    weights = probs_h.reshape(-1).index_select(0, order).float()
     counts = torch.bincount(flat_ids, minlength=num_experts)
     counts_cpu = counts.cpu().tolist()
 
-    out = torch.zeros((S, d_head), dtype=torch.float32, device=x_h.device)
-    tok_start = 0
+    y_sorted = torch.empty((total_routed, d_head), dtype=x_h.dtype, device=x_h.device)
+    inv_order = torch.empty_like(order)
+    inv_order.scatter_(0, order, torch.arange(total_routed, dtype=order.dtype, device=order.device))
 
+    tok_start = 0
     for e0 in range(0, num_experts, e_batch):
         e1 = min(e0 + e_batch, num_experts)
         m_chunk = sum(counts_cpu[e0:e1])
@@ -143,7 +225,6 @@ def run_moe_head_bf16(
 
         tok_end = tok_start + m_chunk
         chunk_tokens = tokens[tok_start:tok_end]
-        chunk_weights = weights[tok_start:tok_end]
         x_chunk = x_h.index_select(0, chunk_tokens)
 
         y_chunk = _run_grouped_chunk(
@@ -152,7 +233,7 @@ def run_moe_head_bf16(
             w_down_h[e0:e1].contiguous(),
             counts[e0:e1],
         )
-        out.index_add_(0, chunk_tokens, y_chunk.float() * chunk_weights.unsqueeze(1))
+        y_sorted[tok_start:tok_end].copy_(y_chunk)
         tok_start = tok_end
 
-    return out.to(x_h.dtype)
+    return moe_gather_reduce(y_sorted, inv_order, probs_h)
