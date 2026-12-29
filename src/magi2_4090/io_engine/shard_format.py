@@ -12,15 +12,12 @@ In 2-SSD striped mode:
   - Drive 1 holds odd  heads (1, 3, 5, 7, 9, 11, 13, 15) of every MoE layer
 In 1-SSD mode:
   - Drive 0 holds all 16 heads (0..15) of every MoE layer.
-
-Each head is stored as one contiguous 432 MiB O_DIRECT slice inside its drive's layer file
-(or shared cyclic synthetic file during benchmarking). Scales are stored in linear row-major
-block-16 order (already unswizzled offline from DAGroup-PKU's 32x4x4 CuTe layout).
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -92,7 +89,33 @@ class NVMeStoreManifest:
     def num_drives(self) -> int:
         return len(self.drive_dirs)
 
+    def validate(self, *, strict_paths: bool = True) -> None:
+        if not self.drive_dirs or len(self.drive_dirs) > 8:
+            raise ValueError(f"Invalid drive_dirs count: {len(self.drive_dirs)} (expected 1..8)")
+        if self.head_bytes <= 0 or (self.head_bytes % 4096) != 0:
+            raise ValueError(f"Invalid head_bytes={self.head_bytes} (must be positive and 4 KiB aligned)")
+        if not math.isfinite(self.global_gain) or self.global_gain <= 0.0:
+            raise ValueError(f"Invalid global_gain={self.global_gain}")
+        resolved_drives = [Path(d).resolve() for d in self.drive_dirs]
+        for (layer_idx, head_idx), loc in self.locations.items():
+            if not (0 <= loc.drive_idx < len(self.drive_dirs)):
+                raise ValueError(f"Head ({layer_idx},{head_idx}) invalid drive_idx={loc.drive_idx}")
+            if loc.nbytes != self.head_bytes:
+                raise ValueError(
+                    f"Head ({layer_idx},{head_idx}) nbytes={loc.nbytes} != manifest head_bytes={self.head_bytes}"
+                )
+            if loc.file_offset < 0 or (loc.file_offset % 4096) != 0:
+                raise ValueError(f"Head ({layer_idx},{head_idx}) invalid file_offset={loc.file_offset}")
+            if strict_paths:
+                resolved_file = Path(loc.file_path).resolve()
+                allowed_dir = resolved_drives[loc.drive_idx]
+                if not resolved_file.is_relative_to(allowed_dir):
+                    raise ValueError(
+                        f"Head ({layer_idx},{head_idx}) file_path '{loc.file_path}' escapes drive dir '{allowed_dir}'"
+                    )
+
     def save(self, path: str | Path) -> None:
+        self.validate(strict_paths=False)
         payload = {
             "drive_dirs": self.drive_dirs,
             "head_bytes": self.head_bytes,
@@ -121,12 +144,14 @@ class NVMeStoreManifest:
                 file_offset=int(entry["file_offset"]),
                 nbytes=int(entry["nbytes"]),
             )
-        return cls(
+        manifest = cls(
             drive_dirs=list(payload["drive_dirs"]),
             head_bytes=int(payload["head_bytes"]),
             global_gain=float(payload.get("global_gain", 1024.0)),
             locations=locs,
         )
+        manifest.validate(strict_paths=True)
+        return manifest
 
     @classmethod
     def build_striped_layout(

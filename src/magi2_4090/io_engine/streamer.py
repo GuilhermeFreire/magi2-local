@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
+import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -13,18 +17,53 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 
-from .shard_format import HEAD_BYTES_NVFP4, NVMeStoreManifest, slice_head_nvfp4
+from .shard_format import NVMeStoreManifest, slice_head_nvfp4
+
+
+def _user_cache_dir() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "magi2_4090"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        os.chmod(base, 0o700)
+        # Verify directory is actually writable (handles read-only sandboxes)
+        probe = base / f".probe_{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return base
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / f"magi2_4090_{os.getuid()}"
+        fallback.mkdir(parents=True, exist_ok=True)
+        os.chmod(fallback, 0o700)
+        return fallback
 
 
 def _build_or_load_lib() -> ctypes.CDLL:
     here = Path(__file__).resolve().parent
     src = here / "_nvme_io.c"
-    so = here / "_nvme_io.so"
-    if not so.exists() or so.stat().st_mtime < src.stat().st_mtime:
-        subprocess.run(
-            ["gcc", "-O3", "-Wall", "-Wextra", "-shared", "-fPIC", "-pthread", str(src), "-o", str(so)],
-            check=True,
-        )
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing C source {_nvme_io_c_path := src}")
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    cache_dir = _user_cache_dir()
+    so = cache_dir / f"_nvme_io_{src_hash}.so"
+
+    if not so.is_file():
+        gcc = shutil.which("gcc")
+        if not gcc:
+            raise RuntimeError("gcc not found on PATH; required to compile _nvme_io.c")
+        fd, tmp_name = tempfile.mkstemp(prefix="_nvme_io_", suffix=".so.tmp", dir=str(cache_dir))
+        os.close(fd)
+        tmp_so = Path(tmp_name)
+        try:
+            subprocess.run(
+                [gcc, "-O3", "-Wall", "-Wextra", "-shared", "-fPIC", "-pthread", str(src), "-o", str(tmp_so)],
+                check=True,
+            )
+            os.chmod(tmp_so, 0o700)
+            os.replace(str(tmp_so), str(so))
+        except BaseException:
+            tmp_so.unlink(missing_ok=True)
+            raise
+
     lib = ctypes.CDLL(str(so))
     lib.nvme_engine_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
     lib.nvme_engine_create.restype = ctypes.c_void_p
@@ -52,6 +91,18 @@ def _build_or_load_lib() -> ctypes.CDLL:
     return lib
 
 
+def _alloc_aligned_pinned(nbytes: int) -> torch.Tensor:
+    """Allocate a guaranteed 4 KiB-aligned CUDA pinned uint8 buffer of exact size `nbytes`."""
+    raw = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+    if raw.data_ptr() % 4096 == 0:
+        return raw
+    # Fallback: over-allocate by 4096 B and slice to a 4 KiB-aligned view
+    padded = torch.empty(nbytes + 4096, dtype=torch.uint8, pin_memory=True)
+    rem = padded.data_ptr() % 4096
+    off = 0 if rem == 0 else (4096 - rem)
+    return padded[off : off + nbytes]
+
+
 class NVMeIOEngine:
     """Thin Python wrapper around the native C io_uring / pread O_DIRECT reader."""
 
@@ -75,6 +126,9 @@ class NVMeIOEngine:
     def open_file(self, path: str) -> int:
         if path in self._fds:
             return self._fds[path]
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"NVMe shard path is not a regular file: {path}")
         fd = self._lib.nvme_open_odirect(path.encode("utf-8"))
         if fd < 0:
             raise OSError(-fd, os.strerror(-fd), path)
@@ -89,9 +143,18 @@ class NVMeIOEngine:
         pinned_tensor: torch.Tensor,
         nbytes: Optional[int] = None,
     ) -> Tuple[int, int]:
-        fd = self.open_file(file_path)
-        size = pinned_tensor.numel() * pinned_tensor.element_size() if nbytes is None else nbytes
+        if not self._handle:
+            raise RuntimeError("NVMeIOEngine is closed")
+        buf_bytes = pinned_tensor.numel() * pinned_tensor.element_size()
+        size = buf_bytes if nbytes is None else int(nbytes)
+        if size <= 0 or size > buf_bytes:
+            raise ValueError(f"Invalid read size {size} for pinned buffer of {buf_bytes} bytes")
+        if file_offset < 0 or (file_offset % 4096) != 0 or (size % 4096) != 0:
+            raise ValueError(f"O_DIRECT requires non-negative 4 KiB-aligned offset/size ({file_offset}, {size})")
         ptr = pinned_tensor.data_ptr()
+        if ptr == 0 or (ptr % 4096) != 0:
+            raise ValueError(f"Pinned buffer pointer {ptr:#x} is null or not 4 KiB aligned")
+        fd = self.open_file(file_path)
         job_id = self._lib.nvme_submit_read(self._handle, drive_idx, fd, file_offset, ptr, size)
         if job_id == 0:
             raise RuntimeError(f"nvme_submit_read failed for {file_path}@{file_offset} ({size} B)")
@@ -108,12 +171,13 @@ class NVMeIOEngine:
         return bool(self._lib.nvme_is_done(self._handle, job_id))
 
     def close(self) -> None:
-        for fd in self._fds.values():
-            self._lib.nvme_close_fd(fd)
-        self._fds.clear()
+        # Stop & join all C worker threads BEFORE closing file descriptors (prevents use-after-close)!
         if self._handle:
             self._lib.nvme_engine_destroy(self._handle)
             self._handle = None
+        for fd in self._fds.values():
+            self._lib.nvme_close_fd(fd)
+        self._fds.clear()
 
     def __del__(self) -> None:
         try:
@@ -151,11 +215,17 @@ class AsyncHeadStreamer:
         qd_per_drive: int = 32,
         prefer_uring: bool = True,
     ) -> None:
+        manifest.validate(strict_paths=True)
         self.manifest = manifest
         self.device = torch.device(device)
         self.head_bytes = manifest.head_bytes
         self.ram_cache_layers: Set[int] = set(ram_cache_layers or ())
         self.vram_cache_layers: Set[int] = set(vram_cache_layers or ())
+        overlap = self.ram_cache_layers & self.vram_cache_layers
+        if overlap:
+            raise ValueError(f"ram_cache_layers and vram_cache_layers must be disjoint, overlap={sorted(overlap)}")
+        if pinned_ring_slots < 1 or vram_ring_slots < 1:
+            raise ValueError("pinned_ring_slots and vram_ring_slots must be >= 1")
 
         self.io = NVMeIOEngine(
             num_drives=manifest.num_drives,
@@ -166,12 +236,8 @@ class AsyncHeadStreamer:
 
         # Pre-allocate 4 KiB-aligned CUDA pinned host ring buffers
         self.pinned_ring: List[torch.Tensor] = [
-            torch.empty(self.head_bytes, dtype=torch.uint8, pin_memory=True)
-            for _ in range(pinned_ring_slots)
+            _alloc_aligned_pinned(self.head_bytes) for _ in range(pinned_ring_slots)
         ]
-        for idx, buf in enumerate(self.pinned_ring):
-            if buf.data_ptr() % 4096 != 0:
-                raise RuntimeError(f"Pinned buffer {idx} is not 4 KiB aligned: {buf.data_ptr()}")
 
         # Pre-allocate VRAM ring buffers + synchronization events
         self.vram_ring: List[torch.Tensor] = [
@@ -187,8 +253,9 @@ class AsyncHeadStreamer:
         # stalls and prevent any cross-stream PyTorch caching-allocator reuse races.
         self._ram_cache: Dict[Tuple[int, int], torch.Tensor] = {}
         self._vram_cache: Dict[Tuple[int, int], torch.Tensor] = {}
+        self._vram_just_populated: Set[Tuple[int, int]] = set()
         self._ram_cache_pool: Dict[Tuple[int, int], torch.Tensor] = {
-            key: torch.empty(self.head_bytes, dtype=torch.uint8, pin_memory=True)
+            key: _alloc_aligned_pinned(self.head_bytes)
             for key in manifest.locations
             if key[0] in self.ram_cache_layers
         }
@@ -208,8 +275,22 @@ class AsyncHeadStreamer:
 
         self.stats = StreamerStats()
 
+    @property
+    def pinned_ram_bytes(self) -> int:
+        return (len(self.pinned_ring) + len(self._ram_cache_pool)) * self.head_bytes
+
     def reset_stats(self) -> None:
         self.stats = StreamerStats()
+        self._vram_just_populated.clear()
+
+    def _submit_into_slot(self, key: Tuple[int, int], pslot: int) -> None:
+        loc = self.manifest.locations[key]
+        token = self.io.submit_read(
+            loc.drive_idx, loc.file_path, loc.file_offset, self.pinned_ring[pslot], loc.nbytes
+        )
+        self._inflight_nvme[key] = (pslot, token)
+        self.stats.nvme_reads += 1
+        self.stats.nvme_bytes += loc.nbytes
 
     def prefetch_nvme(self, layer_idx: int, head_idx: int) -> bool:
         """Non-blocking submission of an NVMe read into a free pinned ring slot. Returns True if submitted."""
@@ -230,11 +311,7 @@ class AsyncHeadStreamer:
             self._free_pinned.append(cand)
         if pslot is None:
             return False
-        loc = self.manifest.locations[key]
-        token = self.io.submit_read(loc.drive_idx, loc.file_path, loc.file_offset, self.pinned_ring[pslot], loc.nbytes)
-        self._inflight_nvme[key] = (pslot, token)
-        self.stats.nvme_reads += 1
-        self.stats.nvme_bytes += loc.nbytes
+        self._submit_into_slot(key, pslot)
         return True
 
     def start_h2d(self, layer_idx: int, head_idx: int) -> None:
@@ -249,10 +326,13 @@ class AsyncHeadStreamer:
             pslot: Optional[int] = None
         else:
             if key not in self._inflight_nvme:
-                # Synchronous fallback submit if caller didn't prefetch
-                if not self._free_pinned:
-                    raise RuntimeError("No free pinned slots available for NVMe read")
-                self.prefetch_nvme(layer_idx, head_idx)
+                # Synchronous fallback submit if caller didn't prefetch (or all slots had pending H2D)
+                if not self.prefetch_nvme(layer_idx, head_idx):
+                    if not self._free_pinned:
+                        raise RuntimeError("No free pinned slots available for NVMe read")
+                    pslot_sync = self._free_pinned.popleft()
+                    self.pinned_free_events[pslot_sync].synchronize()
+                    self._submit_into_slot(key, pslot_sync)
             pslot, token = self._inflight_nvme.pop(key)
             t0 = time.perf_counter()
             self.io.wait(token)
@@ -274,6 +354,7 @@ class AsyncHeadStreamer:
                     self.pinned_free_events[pslot].record(self.copy_stream)
             self.copy_stream.synchronize()
             self._vram_cache[key] = vbuf
+            self._vram_just_populated.add(key)
             if pslot is not None:
                 self._free_pinned.append(pslot)
             return
@@ -296,12 +377,16 @@ class AsyncHeadStreamer:
         """Wait (on GPU stream) for head to arrive in VRAM and return ((gu_q, gu_s, dn_q, dn_s), vslot_handle)."""
         key = (layer_idx, head_idx)
         if key in self._vram_cache:
-            self.stats.vram_hits += 1
+            if key in self._vram_just_populated:
+                self._vram_just_populated.discard(key)
+            else:
+                self.stats.vram_hits += 1
             return slice_head_nvfp4(self._vram_cache[key]), None
 
         if key not in self._inflight_h2d:
             self.start_h2d(layer_idx, head_idx)
             if key in self._vram_cache:
+                self._vram_just_populated.discard(key)
                 return slice_head_nvfp4(self._vram_cache[key]), None
 
         vslot, pslot = self._inflight_h2d.pop(key)
@@ -323,7 +408,10 @@ class AsyncHeadStreamer:
 
     def close(self) -> None:
         self.io.close()
+        self._inflight_nvme.clear()
+        self._inflight_h2d.clear()
         self._ram_cache.clear()
         self._vram_cache.clear()
+        self._vram_just_populated.clear()
         self._ram_cache_pool.clear()
         self._vram_cache_pool.clear()
