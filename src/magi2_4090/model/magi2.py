@@ -228,25 +228,24 @@ class MultiHeadMoE(nn.Module):
             base_idx = schedule_cursor[0]
             sched_len = len(schedule)
 
+            # Batch ALL 16 heads' expert token counts in ONE single GPU->CPU transfer (32 KiB)
+            # so the 16-head loop executes with ZERO GPU->CPU sync stalls!
+            all_counts = torch.stack(
+                [torch.bincount(ids[h].reshape(-1), minlength=self.num_experts) for h in range(self.num_heads)],
+                dim=0,
+            )
+            all_counts_cpu = all_counts.cpu().tolist()
+
             # Ensure head 0 H2D is started (likely already kicked off during attention!)
             streamer.start_h2d(self.layer_idx, 0)
 
             for h in range(self.num_heads):
-                # 1. Keep NVMe prefetch ring full ahead of current schedule position
                 cur_pos = base_idx + h
-                for la in range(1, nvme_lookahead + 1):
-                    nxt = cur_pos + la
-                    if nxt < sched_len:
-                        streamer.prefetch_nvme(*schedule[nxt])
-
-                # 2. Acquire current head in VRAM (GPU-side wait on H2D event, zero CPU block)
+                # 1. Acquire current head in VRAM (GPU-side wait on H2D event, zero CPU block)
                 (gu_q, gu_s, dn_q, dn_s), vslot = streamer.acquire_head(self.layer_idx, h)
 
-                # 3. Start async H2D for the NEXT head while GPU computes current head!
-                if cur_pos + 1 < sched_len:
-                    streamer.start_h2d(*schedule[cur_pos + 1])
-
-                # 4. Run grouped NVFP4 unpack + torch._grouped_mm on current head
+                # 2. Launch ALL GPU kernels for head h FIRST (async, zero sync!) so GPU is busy
+                #    while CPU submits NVMe prefetch + waits/starts H2D for head h+1!
                 out[:, h] = run_moe_head_nvfp4(
                     heads[:, h].contiguous(),
                     probs[h],
@@ -257,10 +256,22 @@ class MultiHeadMoE(nn.Module):
                     dn_s,
                     scratch,
                     inv_global_gain=inv_gain,
+                    counts=all_counts[h],
+                    counts_cpu=all_counts_cpu[h],
                 )
 
-                # 5. Release VRAM ring slot once compute on this stream finishes
+                # 3. Release VRAM ring slot (records compute_done event on GPU stream)
                 streamer.release_head(vslot)
+
+                # 4. Keep NVMe prefetch ring full ahead of current schedule position
+                for la in range(1, nvme_lookahead + 1):
+                    nxt = cur_pos + la
+                    if nxt < sched_len:
+                        streamer.prefetch_nvme(*schedule[nxt])
+
+                # 5. Start async H2D for the NEXT head while GPU is still chewing through head h!
+                if cur_pos + 1 < sched_len:
+                    streamer.start_h2d(*schedule[cur_pos + 1])
 
             schedule_cursor[0] = base_idx + self.num_heads
             return out.reshape(S, -1)

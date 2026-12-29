@@ -107,9 +107,13 @@ class SharedNonExpertBenchModel:
         self._dense_host = self._pin_module(self.dense_layer)
         self._moe_host = self._pin_module(self.moe_layer)
 
-        # Reusable GPU weight copies so we do real pinned H2D into pre-allocated GPU buffers (zero cudaMalloc churn!)
+        # Double-buffered GPU MoE non-expert copies so next layer's H2D overlaps with current layer compute!
         self._dense_gpu = {k: torch.empty_like(v, device=device) for k, v in self._dense_host.items()}
-        self._moe_gpu = {k: torch.empty_like(v, device=device) for k, v in self._moe_host.items()}
+        self._moe_gpu_ring = [
+            {k: torch.empty_like(v, device=device) for k, v in self._moe_host.items()} for _ in range(2)
+        ]
+        self._moe_h2d_events = [torch.cuda.Event(), torch.cuda.Event()]
+        self._moe_comp_events = [torch.cuda.Event(), torch.cuda.Event()]
         self._non_expert_stream = torch.cuda.Stream(device=device)
 
         moe = cfg.moe_config
@@ -139,6 +143,18 @@ class SharedNonExpertBenchModel:
             if name in gpu:
                 t.data = gpu[name]
 
+    def _begin_moe_non_expert_h2d(self, slot: int) -> None:
+        with torch.cuda.stream(self._non_expert_stream):
+            self._non_expert_stream.wait_event(self._moe_comp_events[slot])
+            for name, h in self._moe_host.items():
+                self._moe_gpu_ring[slot][name].copy_(h, non_blocking=True)
+            self._moe_h2d_events[slot].record(self._non_expert_stream)
+
+    def _bind_module_gpu(self, mod: torch.nn.Module, gpu: Dict[str, torch.Tensor]) -> None:
+        for name, t in [*mod.named_parameters(), *mod.named_buffers()]:
+            if name in gpu:
+                t.data = gpu[name]
+
     @torch.no_grad()
     def run_step(
         self,
@@ -146,10 +162,11 @@ class SharedNonExpertBenchModel:
         rope: torch.Tensor,
         ctx: ForwardContext,
         streamer: AsyncHeadStreamer,
-        nvme_lookahead: int = 6,
+        nvme_lookahead: int = 12,
         detailed_profile: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         moe_layers = list(self.cfg.moe_config.moe_layers)
+        moe_set = set(moe_layers)
         num_heads = self.cfg.moe_config.num_heads
         schedule = [(L, h) for L in moe_layers for h in range(num_heads)]
         schedule_cursor = [0]
@@ -162,20 +179,32 @@ class SharedNonExpertBenchModel:
         torch.cuda.synchronize()
         t_step0 = time.perf_counter()
 
+        # Pre-stage first MoE layer's non-expert weights while Dense Layer 0/1 run!
+        moe_slot = 0
+        self._begin_moe_non_expert_h2d(moe_slot)
+
         for layer_idx in range(self.cfg.num_layers):
-            is_moe = layer_idx in self.cfg.moe_config.moe_layers
+            is_moe = layer_idx in moe_set
             mod = self.moe_layer if is_moe else self.dense_layer
-            host = self._moe_host if is_moe else self._dense_host
-            gpu = self._moe_gpu if is_moe else self._dense_gpu
             mod.layer_idx = layer_idx
             if is_moe:
                 mod.mlp.moe_mlp.layer_idx = layer_idx
-
-            t_h = time.perf_counter() if detailed_profile else 0.0
-            self._stage_to_gpu(mod, host, gpu)
-            if detailed_profile:
-                torch.cuda.synchronize()
-                profile["non_expert_h2d_s"] += time.perf_counter() - t_h
+                t_h = time.perf_counter() if detailed_profile else 0.0
+                torch.cuda.current_stream(self.device).wait_event(self._moe_h2d_events[moe_slot])
+                self._bind_module_gpu(mod, self._moe_gpu_ring[moe_slot])
+                if detailed_profile:
+                    torch.cuda.synchronize()
+                    profile["non_expert_h2d_s"] += time.perf_counter() - t_h
+                # Overlap NEXT MoE layer's non-expert H2D with this layer's compute!
+                next_slot = moe_slot ^ 1
+                if (layer_idx + 1) in moe_set:
+                    self._begin_moe_non_expert_h2d(next_slot)
+            else:
+                t_h = time.perf_counter() if detailed_profile else 0.0
+                self._stage_to_gpu(mod, self._dense_host, self._dense_gpu)
+                if detailed_profile:
+                    torch.cuda.synchronize()
+                    profile["non_expert_h2d_s"] += time.perf_counter() - t_h
 
             hidden = mod(
                 hidden,
@@ -188,6 +217,10 @@ class SharedNonExpertBenchModel:
                 nvme_lookahead=nvme_lookahead,
                 profile=profile if detailed_profile else None,
             )
+
+            if is_moe:
+                self._moe_comp_events[moe_slot].record(torch.cuda.current_stream(self.device))
+                moe_slot ^= 1
 
         torch.cuda.synchronize()
         profile["total_s"] = time.perf_counter() - t_step0
@@ -204,7 +237,7 @@ def main():
     parser.add_argument("--vram-cache-layers", type=int, default=0, help="Number of MoE layers to cache in VRAM (e.g., 1)")
     parser.add_argument("--steps", type=int, default=1, help="Number of 40-layer denoising steps to run")
     parser.add_argument("--e-batch", type=int, default=32)
-    parser.add_argument("--nvme-lookahead", type=int, default=6)
+    parser.add_argument("--nvme-lookahead", type=int, default=12)
     parser.add_argument("--detailed-profile", action="store_true")
     args = parser.parse_args()
 

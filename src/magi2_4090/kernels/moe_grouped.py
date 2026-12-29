@@ -150,8 +150,15 @@ def run_moe_head_nvfp4(
     dn_s: torch.Tensor,
     scratch: MoEScratchpad,
     inv_global_gain: float = 1.0 / 1024.0,
+    counts: Optional[torch.Tensor] = None,
+    counts_cpu: Optional[list[int]] = None,
 ) -> torch.Tensor:
-    """Run one MAGI-2 MoE head (256 NVFP4 experts) on x_h [S, d_head] bf16 -> [S, d_head] bf16."""
+    """Run one MAGI-2 MoE head (256 NVFP4 experts) on x_h [S, d_head] bf16 -> [S, d_head] bf16.
+
+    When `counts` and `counts_cpu` are precomputed once per layer for all 16 heads, this function
+    issues ZERO GPU->CPU synchronizations, letting the CPU thread overlap NVMe/H2D prefetching
+    with asynchronous GPU kernel execution.
+    """
     S, d_head = x_h.shape
     num_experts = gu_q.shape[0]
     top_k = ids_h.shape[1]
@@ -160,8 +167,10 @@ def run_moe_head_nvfp4(
     flat_ids = ids_h.reshape(-1)
     order = torch.argsort(flat_ids, stable=True)
     tokens = order // top_k
-    counts = torch.bincount(flat_ids, minlength=num_experts)
-    counts_cpu = counts.cpu().tolist()
+    if counts is None:
+        counts = torch.bincount(flat_ids, minlength=num_experts)
+    if counts_cpu is None:
+        counts_cpu = counts.cpu().tolist()
 
     y_sorted, inv_order, arange_idx = scratch.get_routing_buffers(total_routed)
     inv_order.scatter_(0, order, arange_idx)
