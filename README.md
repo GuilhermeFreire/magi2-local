@@ -1,37 +1,74 @@
 # MAGI-2 Local RTX 4090 Inference Engine
 
-A custom, high-throughput single-GPU inference engine for **Sand AI's MAGI-2** (482B total / 27B active Multi-Head Latent MoE joint audio-video diffusion transformer) designed to run on a single **NVIDIA RTX 4090 (24 GB VRAM)** with **64 GB system RAM** and **dual PCIe Gen4 NVMe SSDs**.
+A custom, high-throughput single-GPU inference engine for **Sand AI's MAGI-2** (482B total / 27B active Multi-Head Latent MoE joint audio-video diffusion transformer) running end-to-end on a single **NVIDIA RTX 4090 (24 GiB VRAM)** with **64 GB system RAM** and **1 or 2 PCIe Gen4 NVMe SSDs**.
 
-## Target Machine
+## Verified Real-Weight Performance (RTX 4090, 2× NVMe `io_uring O_DIRECT`)
 
-| Resource | Spec | Notes |
-| --- | --- | --- |
-| **GPU** | NVIDIA GeForce RTX 4090 (24 GiB, SM89) | PCIe Gen4 x16 (~24–26 GB/s pinned H2D), ~165 TFLOPS BF16 / 330 TFLOPS FP8 (FP32 accum) |
-| **CPU** | AMD Ryzen 9 7900 (12C / 24T, Zen 4) | AVX-512, AVX-512 BF16/VNNI |
-| **System RAM** | 61 GiB usable (~64 GB DDR5) | ~48–52 GiB available when dedicated |
-| **NVMe #1** | Samsung SSD 990 PRO 4TB (Drive A) | PCIe Gen4 x4 (~7.4 GB/s seq read) |
-| **NVMe #2** | SK hynix Platinum P41 2TB (Drive B) | PCIe Gen4 x4 (~7.0 GB/s seq read) |
-| **CUDA** | 12.6 / 13.1 installed (`gds` tools present) | Linux kernel `6.8.0-163-generic`, Python 3.12.3, `uv` installed |
+Tested end-to-end on SandAI's `sample_000` I2V (`896×512` 540p, 5s @ 12.5 fps, 65 frames + 44.1 kHz stereo audio, `S = 32,583` tokens, exact BF16 `Qwen/Qwen3.5-27B` + `DAGroup-PKU/RBA-MAGI-2-NVFP4` + `MAGI-2-TurboVAED` + `EAR-VAE`):
 
-## Core Idea
+| Mode | Stage 1 (Qwen3.5 + VAE) | Stage 2 (482B DiT) | Stage 3 (VAEs + Mux) | Total Time | NVMe Wait | Peak VRAM | Quality vs Exact Dense |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Exact Dense** (`--cache-mode dense --attn-mode dense`) | `28.3 s` | `10.16 min` (16/16 steps) | `5.0 s` | **`10.73 min`** | **`0.00 s`** (`4.17 TB`) | **`11.65 GiB`** | Reference (100% dense) |
+| **Phase 4 Fast** (`--cache-mode s8_safe --attn-mode sol_conservative`) | `28.7 s` | **`4.98 min`** (8/16 steps) | `4.8 s` | **`5.55 min`** (`1.93×`) | **`0.01 s`** (`2.09 TB`) | **`11.66 GiB`** | `23.19 dB` video PSNR, `0.9617` audio spectral cos |
 
-Instead of naive buffered `safetensors` loading (which thrashes the 64 GB Linux page cache and limits single-GPU 4090 streaming to ~2.7–4.2 GB/s, taking 15–21 minutes for a 5s 480p clip), this engine combines:
+## Architecture Highlights
 
-1. **4-bit Pre-Quantized MoE Weights (~243–278 GiB)** with exact BF16/FP32 non-expert weights (`DAGroup-PKU/MAGI-2-NVFP4` or `RadixArk/MAGI-2-INT4` / `mesmertech/MAGI-2-NVFP4`).
-2. **Dual-NVMe Striped `O_DIRECT` + `io_uring` Weight Streamer** (inspired by MiniMax M4's `MFlashKV`): 4 KiB-aligned, head-granular flat shards striped across **both** the Samsung 990 PRO and SK hynix P41 (~12+ GB/s aggregate read), streaming directly into CUDA pinned host ring buffers with zero OS page-cache pollution.
-3. **3-Stage Asynchronous Hardware Pipeline**:
-   `[Dual NVMe (io_uring O_DIRECT) -> Pinned RAM Ring] || [PCIe DMA (H2D Stream) -> VRAM Ring] || [GPU Compute Stream]`
-4. **Fused SM89 W4A16 Grouped MoE GEMM + Clamped SwiGLU**: eliminates both the 4,096-iteration Python expert loop in upstream `magi2.py` and intermediate BF16 dequantization HBM traffic.
-5. **SM89 Sol-Attn + TeaCache** (adapted from NVIDIA `NVlabs/Sana` `sol-engine/models/minimax_h3/RTX4090`): cuts quadratic attention cost by 3–4× on 540p/720p workloads while preserving MAGI-2's 64:8 GQA and attention sinks.
-6. **Strict Stage-Isolated Component Lifecycle**: Encode (`Qwen3.5-27B` + `Wan2.2_VAE` + `EAR_VAE`) → free all encoders → Denoise (full 24 GB VRAM + 50 GB RAM for DiT) → free DiT → Decode (`MAGI-2-TurboVAED` + `EAR_VAE`).
+1. **Exact BF16 Non-Experts + NVFP4 MoE (`DAGroup-PKU/RBA-MAGI-2-NVFP4`)**: Keeps all 784 sensitive tensors (`split_linear`, `Attention`, `mHC`, `shared_expert`, routers, dense layers `[0, 1, 38, 39]`) in exact BF16/FP32 and streams only the 36 routed MoE expert layers (`243.0 GiB`) in NVFP4.
+2. **Configurable 1-SSD or 2-SSD `io_uring O_DIRECT` Streamer** ([_nvme_io.c](src/magi2_4090/io_engine/_nvme_io.c), [streamer.py](src/magi2_4090/io_engine/streamer.py)): Streams 4 KiB-aligned, CuTe-unswizzled 432 MiB MoE heads at **14.69 GB/s** (2× NVMe) directly into CUDA pinned ring buffers with **zero OS page-cache bloat** and **0.00s NVMe wait**.
+3. **SM89 Triton Kernels + Native `torch._grouped_mm`**:
+   - `888.4 GB/s` coalesced NVFP4→BF16 unpack ([nvfp4.py](src/magi2_4090/kernels/nvfp4.py)) + `125 TFLOPS` `torch._grouped_mm` + deterministic zero-atomic `moe_gather_reduce` ([moe_grouped.py](src/magi2_4090/kernels/moe_grouped.py)).
+   - Fused QK-Norm+RoPE, `swiglu7`, 4-stream Sinkhorn `mHC`, and cuDNN 9 `64:8` GQA attention with exact LSE sinks ([ops.py](src/magi2_4090/kernels/ops.py)).
+   - Opt-in SM89 Triton **Sol-Attn** ([sparse_attn.py](src/magi2_4090/kernels/sparse_attn.py)): `0.94×` cuDNN 9 at 100% density, `2.15×–2.45×` faster at 720p while keeping audio/text/reference tokens 100% dense.
+   - Opt-in **Log-SNR Step Caching** ([step_cache.py](src/magi2_4090/pipeline/step_cache.py)): `s5` (11/16 steps), `s8_safe`, and `s8` (8/16 steps) with `< 50 MiB` VRAM overhead.
+4. **Strict 3-Stage Lifecycle + Streaming Exact BF16 `Qwen3.5-27B`** ([text_encoder.py](src/magi2_4090/pipeline/text_encoder.py)): Encodes prompts and multimodal references in exact BF16 using only **`2.37 GiB` VRAM** and **`3.64 GiB` Host RSS**, then frees to `0 MiB` before denoising.
 
-## Performance Targets (RTX 4090, 16 Steps — Updated with Phase 0 Measurements)
+## Quick Start
 
-| Workload | Tokens (`S`) | Community Baseline (`ComfyUI-MAGI2Wrapper`) | Target (Exact 16-Step, 2×NVMe) | Target (Exact 16-Step, 1×NVMe) | Target (Sol-Attn + TeaCache, 2×NVMe) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 540p 5s @ 12.5 fps | ~30.9K | ~15–21 min (at 480p) | **~4.8 min** | **~8.8 min** | **~3.0–3.5 min** |
-| 540p 10s @ 12.5 fps | ~58.0K | — | **~11.5 min** | **~11.5 min** | **~4.5–6.5 min** |
-| 720p 5s @ 12.5 fps | ~61.7K | — | **~12.4 min** | **~12.4 min** | **~5.0–7.1 min** |
+### 1. Download Checkpoints
+```bash
+.venv/bin/python tools/download_ckpts.py --ckpt-root /path/to/magi2_ckpt --components all
+```
+
+### 2. Repack to 2-SSD (or omit `--drive1` for 1-SSD)
+```bash
+PYTHONPATH=src .venv/bin/python tools/repack_nvme.py \
+    --src /path/to/magi2_ckpt/RBA-MAGI-2-NVFP4 \
+    --drive0 /mnt/ssd0/magi2_nvme \
+    --drive1 /path/to/ssd1/magi2_nvme
+```
+
+### 3. Generate Audio+Video
+
+**Exact 16-step dense (highest fidelity, ~10.7 min at 540p 5s):**
+```bash
+PYTORCH_ALLOC_CONF=expandable_segments:True PYTHONPATH=src .venv/bin/python -m magi2_4090.pipeline.cli \
+    --nvme-dir /mnt/ssd0/magi2_nvme \
+    --ckpt-root /path/to/magi2_ckpt \
+    --prompt-file path/to/prompt.txt \
+    --image path/to/first_frame.jpg \
+    --resolution 540p --seconds 5 --fps 12.5 --steps 16 --seed 42 \
+    --non-expert-ram-gb 24 \
+    --output outputs/out_dense.mp4
+```
+
+**Fast mode (~5.5 min at 540p 5s, 2× faster):**
+```bash
+PYTORCH_ALLOC_CONF=expandable_segments:True PYTHONPATH=src .venv/bin/python -m magi2_4090.pipeline.cli \
+    --nvme-dir /mnt/ssd0/magi2_nvme \
+    --ckpt-root /path/to/magi2_ckpt \
+    --prompt "A red fox running across fresh snow at sunrise, crisp crunching footsteps in the cold morning air." \
+    --resolution 540p --seconds 5 --fps 12.5 --steps 16 --seed 42 \
+    --non-expert-ram-gb 24 \
+    --cache-mode s8_safe --attn-mode sol_conservative \
+    --output outputs/out_fast.mp4
+```
+
+## Running Tests
+```bash
+PYTHONPATH=src:. .venv/bin/python tests/test_parity.py
+PYTHONPATH=src:. .venv/bin/python tests/test_repack_and_nonexperts.py
+PYTHONPATH=src:. .venv/bin/python tests/test_phase4_accel.py
+```
 
 ## Documentation
 
@@ -40,6 +77,7 @@ Instead of naive buffered `safetensors` loading (which thrashes the 64 GB Linux 
 - [Phase 0 Hardware Microbenchmarks](docs/03_phase0_benchmarks.md)
 - [Phase 1 Engine Implementation, Parity & 40-Layer Benchmarks](docs/04_phase1_results.md)
 - [Phase 2 GPU Kernel & Overlap Optimization Results](docs/05_phase2_results.md)
+- [Phase 3 & 4 Real-Weight End-to-End Verification & A/B Results](docs/06_phase3_4_real_results.md)
 
 ## License Note
 
