@@ -64,13 +64,17 @@ def _qwen_video_frames(path: str, processor) -> tuple[list[Image.Image], float]:
         min_pixels=_size_value(visual.size, "shortest_edge"),
         max_pixels=_size_value(visual.size, "longest_edge"),
     )
+    abs_path = os.path.abspath(str(path))
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Reference video is not a regular file: {path}")
     command = [
         FFMPEG, "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
-        "-t", f"{MAX_REFERENCE_SECONDS:g}", "-i", str(path), "-map", "0:V:0", "-an", "-sn",
+        "-protocol_whitelist", "file",
+        "-t", f"{MAX_REFERENCE_SECONDS:g}", "-i", f"file:{abs_path}", "-map", "0:V:0", "-an", "-sn",
         "-vf", f"fps={fps:.10f},scale={width}:{height}:flags=lanczos", "-frames:v", str(max_frames),
         "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
     ]
-    stdout = subprocess.run(command, capture_output=True, check=True).stdout
+    stdout = subprocess.run(command, capture_output=True, check=True, timeout=120).stdout
     frame_bytes = width * height * 3
     if not stdout or len(stdout) % frame_bytes:
         raise ValueError(f"could not decode the Qwen frames of {path}")
@@ -90,19 +94,28 @@ def _find(ids: list[int], needle: list[int], after: int = 0) -> int:
 class _ShardWeightReader:
     """Streams sub-module weights from safetensors shards onto GPU while evicting finished shards from page cache."""
 
-    def __init__(self, model_dir: Path) -> None:
-        self.model_dir = model_dir
-        idx_path = model_dir / "model.safetensors.index.json"
+    def __init__(self, model_dir: Path, feature_layer: int = FEATURE_LAYER) -> None:
+        self.model_dir = model_dir.resolve()
+        self.feature_layer = feature_layer
+        idx_path = self.model_dir / "model.safetensors.index.json"
         if idx_path.is_file():
             self.weight_map: Dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
         else:
-            single = model_dir / "model.safetensors"
+            single = self.model_dir / "model.safetensors"
             with safe_open(str(single), framework="pt", device="cpu") as f:
                 self.weight_map = {k: "model.safetensors" for k in f.keys()}
-        self._handles: Dict[str, Any] = {}
+
+        # Validate every shard path stays strictly inside model_dir (prevents path traversal!)
+        self._shard_paths: Dict[str, Path] = {}
+        for shard in set(self.weight_map.values()):
+            resolved = (self.model_dir / shard).resolve()
+            if not resolved.is_relative_to(self.model_dir) or not resolved.is_file():
+                raise ValueError(f"Invalid or out-of-bounds shard path in index.json: '{shard}'")
+            self._shard_paths[shard] = resolved
+
+        self._touched_shards: set[str] = set()
         self._shard_max_layer: Dict[str, int] = {}
         for k, shard in self.weight_map.items():
-            # Track the highest decoder layer index (<= FEATURE_LAYER) stored in each shard
             marker = "language_model.layers."
             pos = k.find(marker)
             if pos != -1:
@@ -110,25 +123,23 @@ class _ShardWeightReader:
                 idx_str = rest.split(".", 1)[0]
                 if idx_str.isdigit():
                     layer_i = int(idx_str)
-                    if layer_i <= FEATURE_LAYER:
+                    if layer_i <= self.feature_layer:
                         self._shard_max_layer[shard] = max(self._shard_max_layer.get(shard, -1), layer_i)
 
-    def _get_handle(self, shard_name: str):
-        if shard_name not in self._handles:
-            self._handles[shard_name] = safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu")
-        return self._handles[shard_name]
-
     def evict_shard(self, shard_name: str) -> None:
-        self._handles.pop(shard_name, None)
+        self._touched_shards.discard(shard_name)
+        shard_path = self._shard_paths.get(shard_name)
+        if shard_path is None:
+            return
         try:
-            fd = os.open(str(self.model_dir / shard_name), os.O_RDONLY)
+            fd = os.open(str(shard_path), os.O_RDONLY)
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
             os.close(fd)
         except OSError:
             pass
 
     def evict_completed_up_to(self, layer_idx: int) -> None:
-        for shard_name in list(self._handles.keys()):
+        for shard_name in list(self._touched_shards):
             if self._shard_max_layer.get(shard_name, -1) <= layer_idx:
                 self.evict_shard(shard_name)
 
@@ -139,14 +150,24 @@ class _ShardWeightReader:
         by_shard: Dict[str, List[tuple[str, str, bool]]] = defaultdict(list)
         param_names = set(name for name, _ in module.named_parameters())
         all_names = list(param_names) + [name for name, _ in module.named_buffers()]
+        matched_params: set[str] = set()
         for local_name in all_names:
             for cand in (f"{ckpt_prefix}.{local_name}", f"model.{ckpt_prefix}.{local_name}"):
                 if cand in self.weight_map:
-                    by_shard[self.weight_map[cand]].append((local_name, cand, local_name in param_names))
+                    is_p = local_name in param_names
+                    by_shard[self.weight_map[cand]].append((local_name, cand, is_p))
+                    if is_p:
+                        matched_params.add(local_name)
                     break
 
+        missing_params = sorted(param_names - matched_params)
+        if missing_params:
+            raise KeyError(
+                f"Missing {len(missing_params)} parameter(s) in checkpoint for '{ckpt_prefix}': {missing_params[:5]}"
+            )
+
         for shard_name, items in by_shard.items():
-            with safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu") as h:
+            with safe_open(str(self._shard_paths[shard_name]), framework="pt", device="cpu") as h:
                 for local_name, ckpt_key, is_param in items:
                     t = h.get_tensor(ckpt_key)
                     if t.is_floating_point():
@@ -159,7 +180,7 @@ class _ShardWeightReader:
                         setattr(parent, attr, torch.nn.Parameter(t, requires_grad=False))
                     else:
                         parent.register_buffer(attr, t, persistent=False)
-            self._handles[shard_name] = True
+            self._touched_shards.add(shard_name)
 
     @staticmethod
     def release_module(module: torch.nn.Module) -> None:
@@ -174,7 +195,7 @@ class _ShardWeightReader:
                 parent.register_buffer(attr, torch.empty(b.shape, dtype=b.dtype, device="meta"), persistent=False)
 
     def close(self) -> None:
-        for shard_name in set(self.weight_map.values()):
+        for shard_name in list(self._shard_paths.keys()):
             self.evict_shard(shard_name)
 
 
@@ -271,7 +292,8 @@ class StreamingQwen35TextEncoder:
         if hasattr(config, "vision_config"):
             config.vision_config._attn_implementation = "sdpa"
 
-        reader = _ShardWeightReader(self.model_path)
+        feature_layer = config.text_config.num_hidden_layers - 3
+        reader = _ShardWeightReader(self.model_path, feature_layer=feature_layer)
         with accelerate.init_empty_weights():
             model = Qwen3_5Model(config)
         model.eval().requires_grad_(False)
@@ -319,11 +341,11 @@ class StreamingQwen35TextEncoder:
                 image_grid_thw=inputs.get("image_grid_thw"),
                 video_grid_thw=inputs.get("video_grid_thw"),
                 attention_mask=inputs["attention_mask"],
-                mm_token_type_ids=inputs["mm_token_type_ids"],
+                mm_token_type_ids=inputs.get("mm_token_type_ids"),
             )
 
-            # 2. Register layer-streaming hooks on decoder layers 0..FEATURE_LAYER (61)
-            #    Early-stop immediately after layer 61 -> matches upstream `hidden_states[-3]` bit-for-bit!
+            # 2. Register layer-streaming hooks on decoder layers 0..feature_layer
+            #    Early-stop immediately after feature_layer -> matches upstream `hidden_states[-3]` bit-for-bit!
             class _EarlyStop(Exception):
                 def __init__(self, hidden: torch.Tensor) -> None:
                     self.hidden = hidden
@@ -339,7 +361,7 @@ class StreamingQwen35TextEncoder:
                     def _post(mod, args, out):
                         reader.release_module(mod)
                         reader.evict_completed_up_to(i)
-                        if i == FEATURE_LAYER:
+                        if i == feature_layer:
                             h = out[0] if isinstance(out, tuple) else out
                             raise _EarlyStop(h.detach())
                     return _post
@@ -354,7 +376,7 @@ class StreamingQwen35TextEncoder:
                     attention_mask=inputs["attention_mask"],
                     use_cache=False,
                 )
-                raise RuntimeError(f"Qwen3.5-27B did not reach target layer {FEATURE_LAYER}")
+                raise RuntimeError(f"Qwen3.5-27B did not reach target layer {feature_layer}")
             except _EarlyStop as stop:
                 hidden_61 = stop.hidden
             finally:

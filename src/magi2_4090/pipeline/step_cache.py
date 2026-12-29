@@ -85,12 +85,31 @@ class StepVelocityCache:
             return set(cfg.skip_steps_16)
         if total_steps < 8:
             return set()
-        # Scale 16-step schedule proportionally while preserving first 4 steps and final step
+        # Scale 16-step schedule proportionally while preserving early anchor steps (0..3),
+        # the final step (total_steps - 1), and capping consecutive skipped steps!
+        max_consec = 2 if (cfg.mode == "s5" or total_steps < 12) else 3
+        candidates = sorted(
+            {
+                int(round(s16 * (total_steps - 1) / 15.0))
+                for s16 in cfg.skip_steps_16
+                if 4 <= int(round(s16 * (total_steps - 1) / 15.0)) <= total_steps - 2
+            }
+        )
         scaled: Set[int] = set()
-        for s16 in cfg.skip_steps_16:
-            s = int(round(s16 * (total_steps - 1) / 15.0))
-            if 4 <= s <= total_steps - 2:
-                scaled.add(s)
+        run_len = 0
+        prev_s = -10
+        for s in candidates:
+            if s == prev_s + 1:
+                if run_len >= max_consec:
+                    # Force this step to be computed as an anchor step!
+                    run_len = 0
+                    prev_s = -10
+                    continue
+                run_len += 1
+            else:
+                run_len = 1
+            scaled.add(s)
+            prev_s = s
         return scaled
 
     def should_skip(self, step: int) -> bool:

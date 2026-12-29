@@ -222,16 +222,33 @@ class MultiHeadMoE(nn.Module):
             self.register_parameter("W_gate_up", None)
             self.register_parameter("W_down", None)
 
-    def route(self, heads: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """heads [S, H, d_head] -> (probs [H, S, top_k], ids [H, S, top_k])."""
+    def route(self, heads: torch.Tensor, chunk_tokens: int = 16384) -> Tuple[torch.Tensor, torch.Tensor]:
+        """heads [S, H, d_head] -> (probs [H, S, top_k], ids [H, S, top_k]).
+
+        Chunks along `S` on long sequences (720p/10s-30s) so transient FP32 routing logits stay small.
+        """
+        S = heads.shape[0]
         H, E = self.num_heads, self.num_experts
-        # Use batched GEMM (torch.bmm) in fp32 instead of strided torch.einsum (~15x faster, exact fp32 routing)
         gate_t = self.router.weight.view(H, E, self.d_head).float().transpose(1, 2)  # [H, d_head, E]
-        heads_hsd = heads.transpose(0, 1).contiguous().float()                       # [H, S, d_head]
-        scores = torch.sigmoid(torch.bmm(heads_hsd, gate_t))
-        biased = scores + self.router.expert_bias.view(H, 1, E)
-        ids = biased.topk(self.top_k, dim=-1).indices
-        probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12) * self.route_scale
+        bias_h = self.router.expert_bias.view(H, 1, E)
+
+        if S <= chunk_tokens:
+            heads_hsd = heads.transpose(0, 1).contiguous().float()
+            scores = torch.sigmoid(torch.bmm(heads_hsd, gate_t))
+            biased = scores + bias_h
+            ids = biased.topk(self.top_k, dim=-1).indices
+            probs = F.normalize(scores.gather(-1, ids), p=1, dim=-1, eps=1e-12) * self.route_scale
+            return probs, ids
+
+        probs = torch.empty((H, S, self.top_k), dtype=torch.float32, device=heads.device)
+        ids = torch.empty((H, S, self.top_k), dtype=torch.int64, device=heads.device)
+        for start in range(0, S, chunk_tokens):
+            end = min(start + chunk_tokens, S)
+            h_c = heads[start:end].transpose(0, 1).contiguous().float()
+            sc = torch.sigmoid(torch.bmm(h_c, gate_t))
+            id_c = (sc + bias_h).topk(self.top_k, dim=-1).indices
+            ids[:, start:end] = id_c
+            probs[:, start:end] = F.normalize(sc.gather(-1, id_c), p=1, dim=-1, eps=1e-12) * self.route_scale
         return probs, ids
 
     def forward(
@@ -555,13 +572,20 @@ class PostAdapter(nn.Module):
         self.final_linear_video = nn.Linear(width, config.video_in_channels, bias=False, dtype=torch.float32)
         self.final_linear_audio = nn.Linear(width, config.audio_in_channels, bias=False, dtype=torch.float32)
 
-    def forward(self, x: torch.Tensor, modality: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, modality: torch.Tensor, chunk_tokens: int = 4096) -> torch.Tensor:
         out = torch.zeros(x.shape[0], self.out_dim, dtype=torch.float32, device=x.device)
         for m, linear in ((VIDEO, self.final_linear_video), (AUDIO, self.final_linear_audio)):
             rows = (modality == m).nonzero().flatten()
-            if rows.numel():
-                y = F.linear(rms_norm_fused(x[rows], None, [], 1e-6, torch.float32), linear.weight.float())
-                out[rows, : linear.out_features] = y
+            n_rows = rows.numel()
+            if n_rows == 0:
+                continue
+            w = linear.weight.float()
+            # Chunk FP32 RMSNorm over width=24576 to avoid multi-GiB transient OOM on 720p/10s-30s!
+            for start in range(0, n_rows, chunk_tokens):
+                end = min(start + chunk_tokens, n_rows)
+                r_chunk = rows[start:end]
+                y = F.linear(rms_norm_fused(x[r_chunk], None, [], 1e-6, torch.float32), w)
+                out[r_chunk, : linear.out_features] = y
         return out
 
 
