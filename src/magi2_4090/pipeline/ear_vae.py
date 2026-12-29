@@ -318,7 +318,7 @@ class AudioVAE:
         self.vae = EAR_VAE()
         # Read on the host so the VAE leaves no transient allocation on the GPU before the transformer loads.
         weights = os.path.join(model_dir, "pretrained_weight", "ear_vae_44k.pyt")
-        self.vae.load_state_dict(torch.load(weights, map_location="cpu", weights_only=False))
+        self.vae.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
         self.vae.to(device).eval().requires_grad_(False)
 
         stats = load_file(stats_path)

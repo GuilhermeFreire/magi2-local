@@ -856,8 +856,8 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", **kwargs):
     with torch.device("meta"):
         model = WanVAE_(**cfg)
 
-    # load checkpoint
-    model.load_state_dict(torch.load(pretrained_path, map_location=device), assign=True)
+    # load checkpoint safely without arbitrary pickle execution
+    model.load_state_dict(torch.load(pretrained_path, map_location=device, weights_only=True), assign=True)
 
     return model
 
@@ -931,9 +931,10 @@ class Wan2_2_VAE:
 
 
 def get_vae2_2(model_path, device="cuda", weight_dtype=torch.float32) -> Wan2_2_VAE:
-    vae = Wan2_2_VAE(vae_pth=model_path).to(device).to(weight_dtype)
+    vae = Wan2_2_VAE(vae_pth=model_path, device=device, dtype=weight_dtype)
     vae.vae.requires_grad_(False)
     vae.vae.eval()
     gc.collect()
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return vae

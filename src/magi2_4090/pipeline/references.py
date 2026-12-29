@@ -20,7 +20,9 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
+from pathlib import Path
 
 import imageio_ffmpeg
 import numpy as np
@@ -48,6 +50,15 @@ PAD_CELL = 16
 # ---------------------------------------------------------------------------
 
 
+def _validate_local_media_path(path) -> str:
+    """Resolve `path` and verify it is a regular local file (blocks URLs, FIFOs, devices, and -flag injection)."""
+    p = Path(path).resolve()
+    st = os.stat(p)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Reference media path must be a regular local file: {path}")
+    return str(p)
+
+
 def parse_groups(value) -> list[dict]:
     """A JSON string, a list of groups or None -> the list of groups, validated and within the limits. A video's
     audio that is the video file itself is dropped when the file has no audio stream."""
@@ -66,6 +77,8 @@ def parse_groups(value) -> list[dict]:
             raise ValueError("expected an image, a video with an optional audio, or a standalone audio")
         if any(not isinstance(p, str) for p in paths.values()):
             raise ValueError("reference paths must be strings")
+        # Validate EVERY reference path (including paired audio_path) as a regular local file upfront!
+        paths = {k: _validate_local_media_path(p) for k, p in paths.items()}
         video = paths.get("video_path")
         if video is not None and paths.get("audio_path") == video and not video_has_audio(video):
             del paths["audio_path"]
@@ -126,13 +139,20 @@ _DURATION = re.compile(r"^  Duration: (\d+):(\d+):(\d+(?:\.\d+)?),", re.M)
 
 @functools.lru_cache(maxsize=256)
 def _media_report(path: str, size: int, mtime_ns: int) -> str:
-    return subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace").stderr
+    return subprocess.run(
+        [FFMPEG, "-hide_banner", "-protocol_whitelist", "file", "-i", f"file:{path}"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+    ).stderr
 
 
 def media_report(path) -> str:
     """``ffmpeg -i``'s report on ``path``."""
-    stat = os.stat(path)
-    return _media_report(str(path), stat.st_size, stat.st_mtime_ns)
+    abs_path = _validate_local_media_path(path)
+    st = os.stat(abs_path)
+    return _media_report(abs_path, st.st_size, st.st_mtime_ns)
 
 
 def media_seconds(path) -> float | None:
@@ -248,14 +268,18 @@ def area_resize(width: int, height: int, max_pixels: int, multiple: int = 16) ->
 def prepare_reference_video(path) -> np.ndarray:
     """[T, H, W, 3] uint8 frames of a reference video: its first 30 s at ``REFERENCE_VIDEO_FPS`` from the start of the
     file, resized by :func:`area_resize`, the last frame repeated up to 4k + 1 frames."""
-    width, height = area_resize(*video_size(path), REFERENCE_VIDEO_PIXELS)
+    abs_path = _validate_local_media_path(path)
+    width, height = area_resize(*video_size(abs_path), REFERENCE_VIDEO_PIXELS)
+    max_frames = int(math.ceil(MAX_REFERENCE_SECONDS * REFERENCE_VIDEO_FPS)) + 1
     command = [
         FFMPEG, "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
-        "-t", f"{MAX_REFERENCE_SECONDS:g}", "-i", str(path), "-map", "0:V:0", "-an", "-sn",
+        "-protocol_whitelist", "file",
+        "-t", f"{MAX_REFERENCE_SECONDS:g}", "-i", f"file:{abs_path}", "-map", "0:V:0", "-an", "-sn",
         "-vf", f"fps={REFERENCE_VIDEO_FPS}:start_time=0,scale={width}:{height}:flags=lanczos",
+        "-frames:v", str(max_frames),
         "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
     ]  # fmt: skip
-    stdout = subprocess.run(command, capture_output=True, check=True).stdout
+    stdout = subprocess.run(command, capture_output=True, check=True, timeout=120).stdout
     frame_bytes = width * height * 3
     if not stdout or len(stdout) % frame_bytes:
         raise ValueError(f"could not decode complete frames of {path}")
@@ -270,13 +294,17 @@ def load_reference_audio(path, *, own_track: bool = False) -> np.ndarray:
     """[2, S] float32 stereo waveform at 44.1 kHz of the first 30 s of ``path``'s first audio stream, scaled down to at
     most -31 dB RMS. ``own_track``: ``path`` is a video and this its own track, padded with silence where it starts
     later than the frames do."""
+    abs_path = _validate_local_media_path(path)
     align = ["-af", "aresample=async=1:first_pts=0"] if own_track else []
     command = [
-        FFMPEG, "-hide_banner", "-loglevel", "error", "-threads", "1", "-t", f"{MAX_REFERENCE_SECONDS:g}",
-        "-i", str(path), "-map", "0:a:0", "-vn", *align, "-ac", "2", "-ar", "44100",
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-protocol_whitelist", "file",
+        "-t", f"{MAX_REFERENCE_SECONDS:g}", "-i", f"file:{abs_path}", "-map", "0:a:0", "-vn", *align,
+        "-t", f"{MAX_REFERENCE_SECONDS:g}",
+        "-ac", "2", "-ar", "44100",
         "-acodec", "pcm_f32le", "-f", "f32le", "pipe:1",
     ]  # fmt: skip
-    stdout = subprocess.run(command, capture_output=True, check=True).stdout
+    stdout = subprocess.run(command, capture_output=True, check=True, timeout=120).stdout
     if not stdout or len(stdout) % 8:
         raise ValueError(f"{path} has no decodable audio samples")
     waveform = np.frombuffer(stdout, dtype="<f4").reshape(-1, 2).T.copy()

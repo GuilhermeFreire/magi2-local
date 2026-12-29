@@ -97,6 +97,21 @@ class GenerationRequest:
     cache_mode: str = "dense"
     attn_mode: str = "dense"
 
+    def __post_init__(self) -> None:
+        if self.resolution not in SIZES:
+            raise ValueError(f"Unsupported resolution '{self.resolution}' (expected {list(SIZES)})")
+        if self.aspect_ratio not in SIZES[self.resolution]:
+            raise ValueError(
+                f"Unsupported aspect ratio '{self.aspect_ratio}' for {self.resolution} "
+                f"(expected {list(SIZES[self.resolution])})"
+            )
+        if not math.isfinite(self.seconds) or self.seconds <= 0:
+            raise ValueError(f"seconds must be finite and > 0, got {self.seconds}")
+        if self.steps < 1:
+            raise ValueError(f"steps must be >= 1, got {self.steps}")
+        if self.fps not in (12.5, 25.0):
+            raise ValueError(f"fps must be 12.5 or 25.0, got {self.fps}")
+
 
 def _snap(frames: float) -> float:
     return round(frames) if math.isclose(frames, round(frames), rel_tol=0.0, abs_tol=1e-6) else frames
@@ -118,9 +133,9 @@ def resizecrop(image: Image.Image, th: int, tw: int) -> Image.Image:
     if w == tw and h == th:
         return image
     if h / w > th / tw:
-        new_w, new_h = int(w), int(int(w) * th / tw)
+        new_w, new_h = max(1, int(w)), max(1, int(int(w) * th / tw))
     else:
-        new_w, new_h = int(int(h) * tw / th), int(h)
+        new_w, new_h = max(1, int(int(h) * tw / th)), max(1, int(h))
     left, top = (w - new_w) / 2, (h - new_h) / 2
     return image.crop((left, top, (w + new_w) / 2, (h + new_h) / 2))
 
@@ -141,20 +156,37 @@ def _shift(t: torch.Tensor, shift: float) -> torch.Tensor:
 
 
 def save_video(path: str, frames: np.ndarray, fps: float, audio=None, sample_rate=44100):
+    dst = Path(path)
+    if dst.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {path}")
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {path}")
     T, H, W, _ = frames.shape
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        cmd = [FFMPEG, "-y", "-loglevel", "error"]
-        cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:"]
+        cmd = [FFMPEG, "-y", "-loglevel", "error", "-protocol_whitelist", "file,pipe"]
+        cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0"]
         if audio is not None:
             wav = os.path.join(tmp, "audio.wav")
             sf.write(wav, audio, sample_rate)
-            cmd += ["-i", wav]
+            cmd += ["-i", f"file:{wav}"]
         cmd += ["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-bf", "0"]
         if audio is not None:
             cmd += ["-c:a", "aac", "-shortest"]
         staged = os.path.join(tmp, "video.mp4")
-        subprocess.run(cmd + [staged], input=np.ascontiguousarray(frames).tobytes(), check=True)
+        # Stream frame-by-frame to ffmpeg stdin so we never duplicate the full uncompressed video in RAM!
+        proc = subprocess.Popen(cmd + [staged], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+        try:
+            for i in range(T):
+                proc.stdin.write(np.ascontiguousarray(frames[i]).tobytes())
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        stderr = proc.stderr.read() if proc.stderr else b""
+        rc = proc.wait(timeout=300)
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, stderr=stderr)
         shutil.move(staged, path)
 
 
@@ -172,6 +204,12 @@ class Magi2RTX4090Runner:
         nvme_lookahead: int = 12,
         e_batch: int = 32,
     ) -> None:
+        if vram_cache_layers < 0 or ram_cache_layers < 0:
+            raise ValueError("vram_cache_layers and ram_cache_layers must be >= 0")
+        if not (0 <= nvme_lookahead <= 32):
+            raise ValueError(f"nvme_lookahead must be in [0, 32], got {nvme_lookahead}")
+        if e_batch < 1:
+            raise ValueError(f"e_batch must be >= 1, got {e_batch}")
         self.paths = paths
         self.device = torch.device(device)
         self.non_expert_ram_gb = non_expert_ram_gb
@@ -268,6 +306,7 @@ class Magi2RTX4090Runner:
             self.paths.non_experts_dir,
             device=dev,
             ram_budget_gib=self.non_expert_ram_gb,
+            reserved_pinned_gib=streamer.pinned_ram_bytes / (1024**3),
         )
         moe_cfg = self.cfg.moe_config
         scratch = MoEScratchpad(
@@ -276,6 +315,8 @@ class Magi2RTX4090Runner:
             d_expert=moe_cfg.expert_intermediate_size,
             device=dev,
         )
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(dev)
 
         print(
             f"[stage 2] DiT ready | {manifest.num_drives}x NVMe ({'io_uring' if streamer.io.using_uring else 'pread'} O_DIRECT) "
@@ -344,10 +385,16 @@ class Magi2RTX4090Runner:
 
                 # Prefetch first unpinned non-expert layers from SSD & stage first MoE layer's non-experts
                 non_experts.prefetch_layer_ssd(0)
-                non_experts.prefetch_layer_ssd(1)
-                non_experts.prefetch_layer_ssd(moe_layers[0])
-                moe_slot = 0
-                non_experts.begin_moe_h2d(moe_layers[0], moe_slot)
+                if self.cfg.num_layers > 1:
+                    non_experts.prefetch_layer_ssd(1)
+                if moe_layers:
+                    non_experts.prefetch_layer_ssd(moe_layers[0])
+                    moe_slot = 0
+                    moe_pos = 0
+                    non_experts.begin_moe_h2d(moe_layers[0], moe_slot)
+                else:
+                    moe_slot = 0
+                    moe_pos = 0
 
                 for layer_idx in range(self.cfg.num_layers):
                     if layer_idx + 2 < self.cfg.num_layers:
@@ -356,8 +403,8 @@ class Magi2RTX4090Runner:
                     if layer_idx in moe_set:
                         mod = non_experts.bind_moe_layer(layer_idx, moe_slot)
                         next_slot = moe_slot ^ 1
-                        if (layer_idx + 1) in moe_set:
-                            non_experts.begin_moe_h2d(layer_idx + 1, next_slot)
+                        if moe_pos + 1 < len(moe_layers):
+                            non_experts.begin_moe_h2d(moe_layers[moe_pos + 1], next_slot)
                         hidden = mod(
                             hidden,
                             rope,
@@ -370,6 +417,7 @@ class Magi2RTX4090Runner:
                         )
                         non_experts.release_moe_slot(moe_slot)
                         moe_slot ^= 1
+                        moe_pos += 1
                     else:
                         mod = non_experts.load_dense_layer(layer_idx)
                         hidden = mod(hidden, rope, ctx)
