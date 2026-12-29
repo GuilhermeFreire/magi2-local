@@ -31,6 +31,7 @@ from magi2_4090.kernels.ops import (
     swiglu7_fused,
     v_perm_to_bhsd,
 )
+from magi2_4090.kernels.sparse_attn import SparseAttnConfig, sparse_attention_with_sinks_and_gate_bhsd
 
 from .config import Magi2ModelConfig, MoEConfig
 
@@ -41,11 +42,24 @@ NUM_MODALITY = 3
 class ForwardContext:
     """Modality permutation and contiguous slice lengths for one denoising forward."""
 
-    def __init__(self, modality: torch.Tensor, valid: int) -> None:
+    def __init__(
+        self,
+        modality: torch.Tensor,
+        valid: int,
+        *,
+        video_tokens: int = 0,
+        step_idx: int = 0,
+        num_layers: int = 40,
+        sparse_cfg: Optional[SparseAttnConfig] = None,
+    ) -> None:
         self.perm = torch.argsort(modality, stable=True)
         self.inv_perm = torch.argsort(self.perm)
         self.sizes = torch.bincount(modality, minlength=NUM_MODALITY).tolist()
         self.valid = valid
+        self.video_tokens = video_tokens if video_tokens > 0 else self.sizes[VIDEO]
+        self.step_idx = step_idx
+        self.num_layers = num_layers
+        self.sparse_cfg = sparse_cfg
 
 
 class RMSNorm(nn.Module):
@@ -106,7 +120,7 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext, *, layer_idx: int = 0) -> torch.Tensor:
         H, G, D = self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
         g = self.linear_g(x.float(), ctx.sizes)
@@ -122,7 +136,21 @@ class Attention(nn.Module):
         v_bhsd = v_perm_to_bhsd(v_raw, ctx.inv_perm, G, D, ctx.valid)
         del qkv, q_raw, k_raw, v_raw
 
-        out_gated = attention_with_sinks_and_gate_bhsd(q_bhsd, k_bhsd, v_bhsd, self.sinks, g, ctx.perm, ctx.valid)
+        if ctx.sparse_cfg is not None and ctx.sparse_cfg.use_sparse(layer_idx, ctx.num_layers, ctx.step_idx, ctx.valid):
+            out_gated = sparse_attention_with_sinks_and_gate_bhsd(
+                q_bhsd,
+                k_bhsd,
+                v_bhsd,
+                self.sinks,
+                g,
+                ctx.perm,
+                ctx.valid,
+                video_tokens=ctx.video_tokens,
+                tau=ctx.sparse_cfg.tau,
+                local_radius=ctx.sparse_cfg.local_radius,
+            )
+        else:
+            out_gated = attention_with_sinks_and_gate_bhsd(q_bhsd, k_bhsd, v_bhsd, self.sinks, g, ctx.perm, ctx.valid)
         del q_bhsd, k_bhsd, v_bhsd, g
         return self.linear_proj(out_gated, ctx.sizes)
 
@@ -437,7 +465,7 @@ class TransformerLayer(nn.Module):
 
         t0 = time.perf_counter() if profile is not None else 0.0
         h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
-        attn_out = self.attention(inp, rope, ctx)
+        attn_out = self.attention(inp, rope, ctx, layer_idx=self.layer_idx)
         s = HyperConnection.post(s, attn_out, h_post, h_res)
         del attn_out, inp
         if profile is not None:

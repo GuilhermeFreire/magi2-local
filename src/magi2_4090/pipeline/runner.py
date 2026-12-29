@@ -23,6 +23,7 @@ from magi2_4090.io_engine.non_experts import NonExpertRunner
 from magi2_4090.io_engine.shard_format import NVMeStoreManifest
 from magi2_4090.io_engine.streamer import AsyncHeadStreamer
 from magi2_4090.kernels.moe_grouped import MoEScratchpad
+from magi2_4090.kernels.sparse_attn import SparseAttnConfig
 from magi2_4090.model.config import Magi2ModelConfig
 from magi2_4090.model.magi2 import ForwardContext
 
@@ -37,6 +38,7 @@ from .references import (
     split_groups,
 )
 from .sequence import DataProxyConfig, References, Sequence
+from .step_cache import StepCacheConfig, StepVelocityCache
 from .text_encoder import StreamingQwen35TextEncoder
 from .turbo_vaed import get_turbo_vaed
 from .vae2_2 import get_vae2_2
@@ -92,6 +94,8 @@ class GenerationRequest:
     seed: int = 42
     video_shift: float = 7.0
     audio_shift: float = 3.0
+    cache_mode: str = "dense"
+    attn_mode: str = "dense"
 
 
 def _snap(frames: float) -> float:
@@ -299,6 +303,15 @@ class Magi2RTX4090Runner:
 
             num_heads = moe_cfg.num_heads
             schedule = [(L, h) for L in moe_layers for h in range(num_heads)]
+            sparse_cfg = SparseAttnConfig.from_mode(req.attn_mode)
+            step_cache = StepVelocityCache(StepCacheConfig.from_mode(req.cache_mode), req.steps)
+            current_step = [0]
+
+            if req.cache_mode != "dense" or req.attn_mode != "dense":
+                print(
+                    f"[stage 2] Phase 4 accelerations active | cache={req.cache_mode} "
+                    f"(skip {sorted(step_cache.skip_set)}) | attn={req.attn_mode}"
+                )
 
             def forward_step(
                 x: torch.Tensor,
@@ -314,7 +327,14 @@ class Magi2RTX4090Runner:
                 hidden[:, : time_features.shape[-1]] = time_features.to(hidden.dtype)
                 non_experts.pre_adapter.to("cpu")
 
-                ctx = ForwardContext(modality, valid)
+                ctx = ForwardContext(
+                    modality,
+                    valid,
+                    video_tokens=seq.V,
+                    step_idx=current_step[0],
+                    num_layers=self.cfg.num_layers,
+                    sparse_cfg=sparse_cfg,
+                )
                 hidden = hidden[ctx.perm]
                 schedule_cursor = [0]
 
@@ -373,6 +393,7 @@ class Magi2RTX4090Runner:
                 return v_lat if first_frame is None else torch.cat([first_frame.to(v_lat), v_lat[:, 1:]], dim=1)
 
             for step in range(req.steps):
+                current_step[0] = step
                 streamer.reset_stats()
                 torch.cuda.synchronize()
                 t_s = time.perf_counter()
@@ -381,7 +402,17 @@ class Magi2RTX4090Runner:
                 video_t = video_ts[step].repeat(T)
                 if first_frame is not None:
                     video_t[0] = 0
-                v_video, v_audio = seq.forward(forward_step, video, video_t, audio, audio_t=float(audio_ts[step]))
+                t_v_scalar = float(video_ts[step])
+                t_a_scalar = float(audio_ts[step])
+
+                if step_cache.should_skip(step):
+                    v_video, v_audio = step_cache.extrapolate(t_v_scalar, t_a_scalar, dtype=video.dtype)
+                    tag = "CACHED"
+                else:
+                    v_video, v_audio = seq.forward(forward_step, video, video_t, audio, audio_t=t_a_scalar)
+                    step_cache.record(t_v_scalar, v_video, t_a_scalar, v_audio)
+                    tag = "sparse" if sparse_cfg.use_sparse(2, self.cfg.num_layers, step, seq.valid) else "dense "
+
                 video = hold(video - v_video * (video_ts[step] - video_ts[step + 1]).to(dev))
                 audio = audio - v_audio * (audio_ts[step] - audio_ts[step + 1]).to(dev)
 
@@ -389,7 +420,7 @@ class Magi2RTX4090Runner:
                 dt_s = time.perf_counter() - t_s
                 peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
                 print(
-                    f"[stage 2] step {step + 1:2d}/{req.steps} | {dt_s:5.2f}s | "
+                    f"[stage 2] step {step + 1:2d}/{req.steps} [{tag}] | {dt_s:5.2f}s | "
                     f"nvme={streamer.stats.nvme_bytes / 1e9:5.1f} GB (wait={streamer.stats.nvme_wait_s:.2f}s) | "
                     f"peak_vram={peak_gb:.2f} GiB"
                 )

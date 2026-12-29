@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from .runner import GenerationRequest, Magi2RTX4090Runner, PipelinePaths
@@ -16,6 +17,7 @@ def main() -> None:
     parser.add_argument("--prompt", type=str, default=None, help="Prompt text")
     parser.add_argument("--prompt-file", type=str, default=None, help="Path to a .txt prompt file")
     parser.add_argument("--image", type=str, default=None, help="Optional first-frame image for I2V")
+    parser.add_argument("--reference-groups", type=str, default=None, help="Optional JSON list of R2V reference groups")
     parser.add_argument("--output", type=str, default="outputs/out.mp4", help="Output MP4 path")
     parser.add_argument("--resolution", choices=["480p", "540p", "720p"], default="540p")
     parser.add_argument("--aspect-ratio", default="16:9")
@@ -23,6 +25,8 @@ def main() -> None:
     parser.add_argument("--fps", type=float, choices=[12.5, 25.0], default=12.5)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cache-mode", choices=["dense", "s5", "s8_safe", "s8"], default="dense", help="Step caching mode")
+    parser.add_argument("--attn-mode", choices=["dense", "sol_conservative", "sol_fast"], default="dense", help="Attention mode")
     parser.add_argument("--non-expert-ram-gb", type=float, default=None, help="Max RAM GiB for pinned non-expert layers (auto if unset)")
     parser.add_argument("--vram-cache-layers", type=int, default=0, help="Number of MoE layers to pin permanently in VRAM")
     parser.add_argument("--ram-cache-layers", type=int, default=0, help="Number of MoE layers to pin permanently in RAM")
@@ -60,16 +64,20 @@ def main() -> None:
         nvme_lookahead=args.nvme_lookahead,
         e_batch=args.e_batch,
     )
+    ref_groups = json.loads(args.reference_groups) if args.reference_groups else []
     req = GenerationRequest(
         prompt=prompt,
         output_path=args.output,
         image=args.image,
+        reference_groups=ref_groups,
         seconds=args.seconds,
         resolution=args.resolution,
         aspect_ratio=args.aspect_ratio,
         fps=args.fps,
         steps=args.steps,
         seed=args.seed,
+        cache_mode=args.cache_mode,
+        attn_mode=args.attn_mode,
     )
     runner.run(req)
 
