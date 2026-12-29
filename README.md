@@ -39,6 +39,7 @@ Instead of naive buffered `safetensors` loading (which thrashes the 64 GB Linux 
 - [Engine Architecture & Phased Development Plan](docs/02_architecture_and_plan.md)
 - [Phase 0 Hardware Microbenchmarks](docs/03_phase0_benchmarks.md)
 - [Phase 1 Engine Implementation, Parity & 40-Layer Benchmarks](docs/04_phase1_results.md)
+- [Phase 2 GPU Kernel & Overlap Optimization Results](docs/05_phase2_results.md)
 
 ## License Note
 
