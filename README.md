@@ -162,6 +162,7 @@ PYTORCH_ALLOC_CONF=expandable_segments:True PYTHONPATH=src .venv/bin/python -m m
 PYTHONPATH=src:. .venv/bin/python tests/test_parity.py
 PYTHONPATH=src:. .venv/bin/python tests/test_repack_and_nonexperts.py
 PYTHONPATH=src:. .venv/bin/python tests/test_phase4_accel.py
+PYTHONPATH=src:. .venv/bin/python tests/test_hardening.py
 ```
 
 ---

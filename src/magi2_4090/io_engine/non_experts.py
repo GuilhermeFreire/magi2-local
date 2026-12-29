@@ -78,11 +78,11 @@ class NonExpertRunner:
         self.device = torch.device(device)
         self.moe_set: Set[int] = set(cfg.moe_config.moe_layers)
 
-        # Auto-size safe pinned RAM budget accounting for AsyncHeadStreamer's pinned allocations
+        # Auto-size safe pinned RAM budget (`MemAvailable` already reflects AsyncHeadStreamer's pinned ring)
         avail = _mem_available_gib()
-        safe_ceiling = max(0.0, min(36.0, avail * 0.60 - reserved_pinned_gib - 6.0))
+        safe_ceiling = max(0.0, min(36.0, avail - 10.0))
         if ram_budget_gib is None:
-            ram_budget_gib = max(0.0, min(36.0, avail * 0.50 - reserved_pinned_gib - 6.0))
+            ram_budget_gib = max(0.0, min(36.0, avail * 0.55 - 8.0))
         else:
             if ram_budget_gib < 0.0:
                 raise ValueError(f"ram_budget_gib must be >= 0, got {ram_budget_gib}")
