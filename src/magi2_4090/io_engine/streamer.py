@@ -220,9 +220,16 @@ class AsyncHeadStreamer:
             return False
         if not self._free_pinned:
             return False
-        pslot = self._free_pinned.popleft()
-        # Ensure previous H2D from this pinned slot finished before NVMe overwrites it
-        self.pinned_free_events[pslot].synchronize()
+        # Pick a free pinned slot whose previous H2D has already completed (non-blocking, zero CPU stall!)
+        pslot: Optional[int] = None
+        for _ in range(len(self._free_pinned)):
+            cand = self._free_pinned.popleft()
+            if self.pinned_free_events[cand].query():
+                pslot = cand
+                break
+            self._free_pinned.append(cand)
+        if pslot is None:
+            return False
         loc = self.manifest.locations[key]
         token = self.io.submit_read(loc.drive_idx, loc.file_path, loc.file_offset, self.pinned_ring[pslot], loc.nbytes)
         self._inflight_nvme[key] = (pslot, token)
