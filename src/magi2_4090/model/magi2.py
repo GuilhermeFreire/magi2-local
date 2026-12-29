@@ -23,10 +23,13 @@ from magi2_4090.io_engine.streamer import AsyncHeadStreamer
 from magi2_4090.kernels.moe_grouped import MoEScratchpad, run_moe_head_bf16, run_moe_head_nvfp4
 from magi2_4090.kernels.ops import (
     attention_with_sinks,
+    attention_with_sinks_and_gate_bhsd,
     mhc_post_fused,
     mhc_pre_fused,
+    qk_norm_rope_to_bhsd,
     rms_norm_fused,
     swiglu7_fused,
+    v_perm_to_bhsd,
 )
 
 from .config import Magi2ModelConfig, MoEConfig
@@ -104,23 +107,24 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        rows, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
+        H, G, D = self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
         g = self.linear_g(x.float(), ctx.sizes)
         qkv = self.linear_qkv(x, ctx.sizes)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
+        q_raw, k_raw, v_raw = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
 
-        q = apply_rope(self.q_norm(q.reshape(rows, H, D), ctx.sizes)[ctx.inv_perm], rope)
-        k = apply_rope(self.k_norm(k.reshape(rows, G, D), ctx.sizes)[ctx.inv_perm], rope)
-        v = v.reshape(rows, G, D)[ctx.inv_perm]
-        del qkv
+        q_bhsd = qk_norm_rope_to_bhsd(
+            q_raw, self.q_norm.weight, rope, ctx.inv_perm, ctx.sizes, H, D, ctx.valid, self.q_norm.eps
+        )
+        k_bhsd = qk_norm_rope_to_bhsd(
+            k_raw, self.k_norm.weight, rope, ctx.inv_perm, ctx.sizes, G, D, ctx.valid, self.k_norm.eps
+        )
+        v_bhsd = v_perm_to_bhsd(v_raw, ctx.inv_perm, G, D, ctx.valid)
+        del qkv, q_raw, k_raw, v_raw
 
-        out = attention_with_sinks(q, k, v, self.sinks, ctx.valid)
-        del q, k, v
-
-        gate = torch.sigmoid(g).view(rows, H)
-        out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
-        return self.linear_proj(out, ctx.sizes)
+        out_gated = attention_with_sinks_and_gate_bhsd(q_bhsd, k_bhsd, v_bhsd, self.sinks, g, ctx.perm, ctx.valid)
+        del q_bhsd, k_bhsd, v_bhsd, g
+        return self.linear_proj(out_gated, ctx.sizes)
 
 
 class DenseMLP(nn.Module):
