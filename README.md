@@ -25,18 +25,19 @@ Instead of naive buffered `safetensors` loading (which thrashes the 64 GB Linux 
 5. **SM89 Sol-Attn + TeaCache** (adapted from NVIDIA `NVlabs/Sana` `sol-engine/models/minimax_h3/RTX4090`): cuts quadratic attention cost by 3–4× on 540p/720p workloads while preserving MAGI-2's 64:8 GQA and attention sinks.
 6. **Strict Stage-Isolated Component Lifecycle**: Encode (`Qwen3.5-27B` + `Wan2.2_VAE` + `EAR_VAE`) → free all encoders → Denoise (full 24 GB VRAM + 50 GB RAM for DiT) → free DiT → Decode (`MAGI-2-TurboVAED` + `EAR_VAE`).
 
-## Performance Targets (RTX 4090, 16 Steps)
+## Performance Targets (RTX 4090, 16 Steps — Updated with Phase 0 Measurements)
 
-| Workload | Tokens (`S`) | Community Baseline (`ComfyUI-MAGI2Wrapper`) | Target (Exact 16-Step Dense Attn) | Target (Sol-Attn + TeaCache) |
-| --- | ---: | ---: | ---: | ---: |
-| 540p 5s @ 12.5 fps | ~30.9K | ~15–21 min (at 480p) | **~5.5–7.0 min** | **~3.5–4.5 min** |
-| 540p 10s @ 12.5 fps | ~58.0K | — | **~15–16 min** | **~6–9 min** |
-| 720p 5s @ 12.5 fps | ~61.7K | — | **~17–18 min** | **~6.5–10 min** |
+| Workload | Tokens (`S`) | Community Baseline (`ComfyUI-MAGI2Wrapper`) | Target (Exact 16-Step, 2×NVMe) | Target (Exact 16-Step, 1×NVMe) | Target (Sol-Attn + TeaCache, 2×NVMe) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 540p 5s @ 12.5 fps | ~30.9K | ~15–21 min (at 480p) | **~4.8 min** | **~8.8 min** | **~3.0–3.5 min** |
+| 540p 10s @ 12.5 fps | ~58.0K | — | **~11.5 min** | **~11.5 min** | **~4.5–6.5 min** |
+| 720p 5s @ 12.5 fps | ~61.7K | — | **~12.4 min** | **~12.4 min** | **~5.0–7.1 min** |
 
 ## Documentation
 
 - [Research Notes & Roofline Analysis](docs/01_research_notes.md)
 - [Engine Architecture & Phased Development Plan](docs/02_architecture_and_plan.md)
+- [Phase 0 Hardware Microbenchmarks](docs/03_phase0_benchmarks.md)
 
 ## License Note
 

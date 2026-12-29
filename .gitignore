@@ -21,6 +21,7 @@ __pycache__/
 *.py[cod]
 *.so
 *.o
+benchmarks/bench_io
 build/
 dist/
 *.egg-info/
@@ -28,3 +29,4 @@ dist/
 .ruff_cache/
 .mypy_cache/
 .triton/
+cufile.log
