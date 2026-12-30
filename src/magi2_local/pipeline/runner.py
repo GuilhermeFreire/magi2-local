@@ -9,10 +9,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Set
+from typing import Any, Callable, Optional, Set
 
 import numpy as np
 import soundfile as sf
@@ -190,6 +191,10 @@ def save_video(path: str, frames: np.ndarray, fps: float, audio=None, sample_rat
         shutil.move(staged, path)
 
 
+class GenerationCancelled(RuntimeError):
+    """Raised cooperatively when a generation job is cancelled."""
+
+
 class Magi2RTX4090Runner:
     """Strict 3-stage runner: Stage 1 Encode -> Free -> Stage 2 Denoise -> Free -> Stage 3 Decode."""
 
@@ -223,14 +228,43 @@ class Magi2RTX4090Runner:
     # ---- Stage 1: Encode conditions & free all encoders ----
 
     @torch.no_grad()
-    def _stage1_encode(self, req: GenerationRequest, width: int, height: int) -> dict:
+    def _stage1_encode(
+        self,
+        req: GenerationRequest,
+        width: int,
+        height: int,
+        emit: Callable[[dict[str, Any]], None],
+        check_cancel: Callable[[], None],
+    ) -> dict:
         t0 = time.perf_counter()
+        check_cancel()
         groups = parse_groups(req.reference_groups)
         images, videos, audios, parents = split_groups(groups)
 
+        emit({
+            "event": "stage1_start",
+            "stage": 1,
+            "substage": "qwen_init",
+            "detail": f"Loading Qwen3.5-27B BF16 ({len(groups)} ref groups)...",
+            "sub_current": 0,
+            "sub_total": 62,
+        })
         print(f"[stage 1] Encoding prompt with streaming BF16 Qwen3.5-27B ({len(groups)} ref groups)...")
         qwen = StreamingQwen35TextEncoder(self.paths.text_encoder_dir, device=self.device)
-        text = qwen.encode(req.prompt, groups)
+        text = qwen.encode(
+            req.prompt,
+            groups,
+            progress_cb=lambda cur, tot: emit({
+                "event": "stage1_qwen_layer",
+                "stage": 1,
+                "substage": "qwen",
+                "detail": f"Qwen3.5-27B BF16 layer {cur}/{tot}",
+                "sub_current": cur,
+                "sub_total": tot,
+                "peak_vram_gib": (torch.cuda.max_memory_allocated(self.device) / (1024**3)) if torch.cuda.is_available() else 0.0,
+            }),
+            cancel_check=check_cancel,
+        )
         del qwen
         gc.collect()
         torch.cuda.empty_cache()
@@ -238,35 +272,78 @@ class Magi2RTX4090Runner:
 
         first_frame = None
         ref_images, ref_videos, ref_audios = [], [], []
+        check_cancel()
 
         if req.image is not None or images or videos:
             assert self.paths.wan_vae_pth is not None and self.paths.wan_vae_pth.is_file(), (
                 "I2V/R2V requires Wan2.2_VAE.pth (--wan-vae)"
             )
+            n_vis = (1 if req.image is not None else 0) + len(images) + len(videos)
+            vis_done = 0
+            emit({
+                "event": "stage1_vae",
+                "stage": 1,
+                "substage": "wan_vae",
+                "detail": f"Wan2.2 VAE encoding visual inputs (0/{n_vis})...",
+                "sub_current": 0,
+                "sub_total": n_vis,
+            })
             vae = get_vae2_2(str(self.paths.wan_vae_pth), self.device, weight_dtype=torch.float32)
-            if req.image is not None:
-                im = resizecrop(load_image(req.image), height, width).resize((width, height), Image.Resampling.LANCZOS)
-                pixels = torch.from_numpy(np.asarray(im).astype(np.float32) / 255.0).permute(2, 0, 1)
-                pixels = (2.0 * pixels - 1.0).to(self.device, torch.bfloat16)
-                first_frame = vae.encode(pixels[None, :, None].float())[0].cpu()
-            for p in images:
-                ref_images.append(vae.encode(_vae_input(prepare_reference_image(p), self.device))[0].cpu())
-            for p in videos:
-                ref_videos.append(vae.encode(_vae_input(prepare_reference_video(p), self.device))[0].cpu())
-            del vae
-            gc.collect()
-            torch.cuda.empty_cache()
+            try:
+                if req.image is not None:
+                    check_cancel()
+                    im = resizecrop(load_image(req.image), height, width).resize((width, height), Image.Resampling.LANCZOS)
+                    pixels = torch.from_numpy(np.asarray(im).astype(np.float32) / 255.0).permute(2, 0, 1)
+                    pixels = (2.0 * pixels - 1.0).to(self.device, torch.bfloat16)
+                    first_frame = vae.encode(pixels[None, :, None].float())[0].cpu()
+                    vis_done += 1
+                    emit({"event": "stage1_vae", "stage": 1, "substage": "wan_vae", "detail": f"Wan2.2 VAE encoded first frame ({vis_done}/{n_vis})", "sub_current": vis_done, "sub_total": n_vis})
+                for p in images:
+                    check_cancel()
+                    ref_images.append(vae.encode(_vae_input(prepare_reference_image(p), self.device))[0].cpu())
+                    vis_done += 1
+                    emit({"event": "stage1_vae", "stage": 1, "substage": "wan_vae", "detail": f"Wan2.2 VAE encoded visual inputs ({vis_done}/{n_vis})", "sub_current": vis_done, "sub_total": n_vis})
+                for p in videos:
+                    check_cancel()
+                    ref_videos.append(vae.encode(_vae_input(prepare_reference_video(p), self.device))[0].cpu())
+                    vis_done += 1
+                    emit({"event": "stage1_vae", "stage": 1, "substage": "wan_vae", "detail": f"Wan2.2 VAE encoded visual inputs ({vis_done}/{n_vis})", "sub_current": vis_done, "sub_total": n_vis})
+            finally:
+                del vae
+                gc.collect()
+                torch.cuda.empty_cache()
 
         if audios:
+            check_cancel()
+            emit({
+                "event": "stage1_audio_vae",
+                "stage": 1,
+                "substage": "ear_vae",
+                "detail": f"EAR-VAE encoding {len(audios)} audio reference(s)...",
+                "sub_current": 0,
+                "sub_total": len(audios),
+            })
             own_track = [p >= 0 and path == videos[p] for path, p in zip(audios, parents)]
             audio_vae = AudioVAE(str(self.paths.ear_vae_dir), str(self.paths.audio_latent_stats), self.device)
-            for path, own in zip(audios, own_track):
-                ref_audios.append(audio_vae.encode(torch.from_numpy(load_reference_audio(path, own_track=own))).cpu())
-            del audio_vae
-            gc.collect()
-            torch.cuda.empty_cache()
+            try:
+                for idx_a, (path, own) in enumerate(zip(audios, own_track), 1):
+                    check_cancel()
+                    ref_audios.append(audio_vae.encode(torch.from_numpy(load_reference_audio(path, own_track=own))).cpu())
+                    emit({"event": "stage1_audio_vae", "stage": 1, "substage": "ear_vae", "detail": f"EAR-VAE encoded audio reference ({idx_a}/{len(audios)})", "sub_current": idx_a, "sub_total": len(audios)})
+            finally:
+                del audio_vae
+                gc.collect()
+                torch.cuda.empty_cache()
 
-        print(f"[stage 1] Condition encoding complete in {time.perf_counter() - t0:.1f}s (all encoders freed)")
+        dt1 = time.perf_counter() - t0
+        print(f"[stage 1] Condition encoding complete in {dt1:.1f}s (all encoders freed)")
+        emit({
+            "event": "stage1_done",
+            "stage": 1,
+            "detail": f"Encoded conditions in {dt1:.1f}s (text tokens={text.shape[0]})",
+            "elapsed_stage_s": dt1,
+            "text_tokens": int(text.shape[0]),
+        })
         return {
             "text": text,
             "audio_parents": parents,
@@ -280,7 +357,13 @@ class Magi2RTX4090Runner:
 
     @torch.no_grad()
     def _stage2_denoise(
-        self, req: GenerationRequest, cond: dict, grid: tuple[int, int, int], audio_len: int
+        self,
+        req: GenerationRequest,
+        cond: dict,
+        grid: tuple[int, int, int],
+        audio_len: int,
+        emit: Callable[[dict[str, Any]], None],
+        check_cancel: Callable[[], None],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         t_stage = time.perf_counter()
         dev = self.device
@@ -354,6 +437,30 @@ class Magi2RTX4090Runner:
                     f"(skip {sorted(step_cache.skip_set)}) | attn={req.attn_mode}"
                 )
 
+            planned_modes = []
+            for s_idx in range(req.steps):
+                if step_cache.should_skip(s_idx):
+                    planned_modes.append("CACHED")
+                elif sparse_cfg.use_sparse(2, self.cfg.num_layers, s_idx, seq.valid):
+                    planned_modes.append("sparse")
+                else:
+                    planned_modes.append("dense")
+
+            emit({
+                "event": "stage2_ready",
+                "stage": 2,
+                "detail": f"482B DiT ready ({manifest.num_drives}x NVMe {'io_uring' if streamer.io.using_uring else 'pread'} O_DIRECT)",
+                "total_steps": req.steps,
+                "total_layers": self.cfg.num_layers,
+                "planned_modes": planned_modes,
+                "seq_tokens": int(seq.valid),
+                "video_tokens": int(seq.V),
+                "audio_tokens": int(seq.A),
+                "text_tokens": int(cond["text"].shape[0]),
+                "num_drives": manifest.num_drives,
+                "io_engine": "io_uring" if streamer.io.using_uring else "pread",
+            })
+
             def forward_step(
                 x: torch.Tensor,
                 text: torch.Tensor,
@@ -362,6 +469,7 @@ class Magi2RTX4090Runner:
                 time_features: torch.Tensor,
                 valid: int,
             ) -> torch.Tensor:
+                check_cancel()
                 non_experts.pre_adapter.to(dev)
                 rope = non_experts.pre_adapter.rope(coords)
                 hidden = non_experts.pre_adapter(x, text, modality)
@@ -397,6 +505,7 @@ class Magi2RTX4090Runner:
                     moe_pos = 0
 
                 for layer_idx in range(self.cfg.num_layers):
+                    check_cancel()
                     if layer_idx + 2 < self.cfg.num_layers:
                         non_experts.prefetch_layer_ssd(layer_idx + 2)
 
@@ -422,6 +531,20 @@ class Magi2RTX4090Runner:
                         mod = non_experts.load_dense_layer(layer_idx)
                         hidden = mod(hidden, rope, ctx)
 
+                    emit({
+                        "event": "stage2_layer",
+                        "stage": 2,
+                        "step": current_step[0] + 1,
+                        "total_steps": req.steps,
+                        "step_mode": planned_modes[current_step[0]],
+                        "layer": layer_idx + 1,
+                        "total_layers": self.cfg.num_layers,
+                        "detail": f"Step {current_step[0] + 1}/{req.steps} [{planned_modes[current_step[0]]}] — Layer {layer_idx + 1}/{self.cfg.num_layers}",
+                        "nvme_gb": streamer.stats.nvme_bytes / 1e9,
+                        "nvme_wait_s": streamer.stats.nvme_wait_s,
+                        "peak_vram_gib": (torch.cuda.max_memory_allocated(dev) / (1024**3)) if torch.cuda.is_available() else 0.0,
+                    })
+
                 hidden = hidden[ctx.inv_perm]
                 non_experts.post_adapter.to(dev)
                 out = non_experts.post_adapter(hidden, modality)
@@ -441,10 +564,22 @@ class Magi2RTX4090Runner:
                 return v_lat if first_frame is None else torch.cat([first_frame.to(v_lat), v_lat[:, 1:]], dim=1)
 
             for step in range(req.steps):
+                check_cancel()
                 current_step[0] = step
                 streamer.reset_stats()
                 torch.cuda.synchronize()
                 t_s = time.perf_counter()
+
+                emit({
+                    "event": "stage2_step_start",
+                    "stage": 2,
+                    "step": step + 1,
+                    "total_steps": req.steps,
+                    "step_mode": planned_modes[step],
+                    "layer": 0,
+                    "total_layers": self.cfg.num_layers,
+                    "detail": f"Step {step + 1}/{req.steps} [{planned_modes[step]}] starting...",
+                })
 
                 video = hold(video)
                 video_t = video_ts[step].repeat(T)
@@ -459,7 +594,7 @@ class Magi2RTX4090Runner:
                 else:
                     v_video, v_audio = seq.forward(forward_step, video, video_t, audio, audio_t=t_a_scalar)
                     step_cache.record(t_v_scalar, v_video, t_a_scalar, v_audio)
-                    tag = "sparse" if sparse_cfg.use_sparse(2, self.cfg.num_layers, step, seq.valid) else "dense "
+                    tag = "sparse" if sparse_cfg.use_sparse(2, self.cfg.num_layers, step, seq.valid) else "dense"
 
                 video = hold(video - v_video * (video_ts[step] - video_ts[step + 1]).to(dev))
                 audio = audio - v_audio * (audio_ts[step] - audio_ts[step + 1]).to(dev)
@@ -468,12 +603,33 @@ class Magi2RTX4090Runner:
                 dt_s = time.perf_counter() - t_s
                 peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
                 print(
-                    f"[stage 2] step {step + 1:2d}/{req.steps} [{tag}] | {dt_s:5.2f}s | "
+                    f"[stage 2] step {step + 1:2d}/{req.steps} [{tag:6s}] | {dt_s:5.2f}s | "
                     f"nvme={streamer.stats.nvme_bytes / 1e9:5.1f} GB (wait={streamer.stats.nvme_wait_s:.2f}s) | "
                     f"peak_vram={peak_gb:.2f} GiB"
                 )
+                emit({
+                    "event": "stage2_step_done",
+                    "stage": 2,
+                    "step": step + 1,
+                    "total_steps": req.steps,
+                    "step_mode": tag,
+                    "layer": self.cfg.num_layers,
+                    "total_layers": self.cfg.num_layers,
+                    "step_seconds": dt_s,
+                    "nvme_gb": streamer.stats.nvme_bytes / 1e9,
+                    "nvme_wait_s": streamer.stats.nvme_wait_s,
+                    "peak_vram_gib": peak_gb,
+                    "detail": f"Step {step + 1}/{req.steps} [{tag}] done in {dt_s:.1f}s",
+                })
 
-            print(f"[stage 2] Denoising finished in {(time.perf_counter() - t_stage) / 60:.2f} min")
+            dt_stage2 = time.perf_counter() - t_stage
+            print(f"[stage 2] Denoising finished in {dt_stage2 / 60:.2f} min")
+            emit({
+                "event": "stage2_done",
+                "stage": 2,
+                "elapsed_stage_s": dt_stage2,
+                "detail": f"Denoising finished in {dt_stage2 / 60:.2f} min",
+            })
             return video.cpu(), audio.cpu()
         finally:
             streamer.close()
@@ -486,42 +642,128 @@ class Magi2RTX4090Runner:
 
     @torch.no_grad()
     def _stage3_decode(
-        self, video_lat: torch.Tensor, audio_lat: torch.Tensor, fps: float, output_path: str
+        self,
+        video_lat: torch.Tensor,
+        audio_lat: torch.Tensor,
+        fps: float,
+        output_path: str,
+        emit: Callable[[dict[str, Any]], None],
+        check_cancel: Callable[[], None],
     ) -> None:
         t0 = time.perf_counter()
         dev = self.device
+        check_cancel()
+        emit({
+            "event": "stage3_video",
+            "stage": 3,
+            "substage": "turbo_vae",
+            "detail": "Decoding video frames with MAGI-2-TurboVAED...",
+            "sub_current": 0,
+            "sub_total": 3,
+        })
         print("[stage 3] Decoding video with MAGI-2-TurboVAED...")
         turbo_vae = get_turbo_vaed(str(self.paths.turbo_vae_dir), dev, torch.bfloat16)
-        video = turbo_vae.decode(video_lat[None].to(dev, torch.bfloat16))[0]
-        chunks = []
-        for start in range(0, video.shape[1], _DECODE_CHUNK):
-            chunk = video[:, start : start + _DECODE_CHUNK].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
-            chunks.append(chunk.permute(1, 2, 3, 0).to(torch.uint8).cpu())
-        frames = torch.cat(chunks + [chunks[-1][-1:]] * tail_frames(fps)).numpy()
-        del turbo_vae, video, chunks
-        gc.collect()
-        torch.cuda.empty_cache()
+        try:
+            video = turbo_vae.decode(video_lat[None].to(dev, torch.bfloat16))[0]
+            chunks = []
+            for start in range(0, video.shape[1], _DECODE_CHUNK):
+                chunk = video[:, start : start + _DECODE_CHUNK].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
+                chunks.append(chunk.permute(1, 2, 3, 0).to(torch.uint8).cpu())
+            frames = torch.cat(chunks + [chunks[-1][-1:]] * tail_frames(fps)).numpy()
+        finally:
+            del turbo_vae
+            if "video" in locals():
+                del video
+            if "chunks" in locals():
+                del chunks
+            gc.collect()
+            torch.cuda.empty_cache()
 
+        check_cancel()
+        emit({
+            "event": "stage3_audio",
+            "stage": 3,
+            "substage": "ear_vae",
+            "detail": f"Decoding stereo 44.1 kHz audio with EAR-VAE ({frames.shape[0]} video frames ready)...",
+            "sub_current": 1,
+            "sub_total": 3,
+        })
         print("[stage 3] Decoding stereo 44.1 kHz audio with EAR-VAE...")
         audio_vae = AudioVAE(str(self.paths.ear_vae_dir), str(self.paths.audio_latent_stats), dev)
-        waveform = audio_vae.decode(audio_lat.to(dev)).T.float().cpu().numpy()
-        sr = audio_vae.sample_rate
-        del audio_vae
-        gc.collect()
-        torch.cuda.empty_cache()
+        try:
+            waveform = audio_vae.decode(audio_lat.to(dev)).T.float().cpu().numpy()
+            sr = audio_vae.sample_rate
+        finally:
+            del audio_vae
+            gc.collect()
+            torch.cuda.empty_cache()
 
+        check_cancel()
+        emit({
+            "event": "stage3_mux",
+            "stage": 3,
+            "substage": "ffmpeg",
+            "detail": f"Muxing {frames.shape[0]} frames @ {fps:g} fps + stereo audio to MP4...",
+            "sub_current": 2,
+            "sub_total": 3,
+        })
         save_video(output_path, frames, fps, waveform, sr)
-        print(f"[stage 3] Saved {output_path} ({frames.shape[0]} frames @ {fps} fps + 44.1kHz stereo) in {time.perf_counter() - t0:.1f}s")
+        dt3 = time.perf_counter() - t0
+        print(f"[stage 3] Saved {output_path} ({frames.shape[0]} frames @ {fps} fps + 44.1kHz stereo) in {dt3:.1f}s")
+        emit({
+            "event": "stage3_done",
+            "stage": 3,
+            "sub_current": 3,
+            "sub_total": 3,
+            "elapsed_stage_s": dt3,
+            "num_frames": int(frames.shape[0]),
+            "detail": f"Saved {frames.shape[0]} frames @ {fps:g} fps + 44.1 kHz stereo in {dt3:.1f}s",
+        })
 
-    def run(self, req: GenerationRequest) -> None:
+    def run(
+        self,
+        req: GenerationRequest,
+        *,
+        progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
         t_total = time.perf_counter()
         width, height = SIZES[req.resolution][req.aspect_ratio]
         T, A = latent_lengths(req.seconds, req.fps, stride=4)
         grid = (T, height // 16, width // 16)
-        print(f"=== MAGI-2 RTX 4090 | {width}x{height} @ {req.fps:g} fps ({req.seconds}s -> {T}v/{A}a latents), seed={req.seed} ===")
 
-        cond = self._stage1_encode(req, width, height)
-        video_lat, audio_lat = self._stage2_denoise(req, cond, grid, A)
+        def emit(payload: dict[str, Any]) -> None:
+            if progress_cb is not None:
+                progress_cb(payload)
+
+        def check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GenerationCancelled("Generation cancelled by user")
+
+        print(f"=== MAGI-2 Local | {width}x{height} @ {req.fps:g} fps ({req.seconds}s -> {T}v/{A}a latents), seed={req.seed} ===")
+        emit({
+            "event": "started",
+            "stage": 1,
+            "width": width,
+            "height": height,
+            "fps": req.fps,
+            "seconds": req.seconds,
+            "video_latents": T,
+            "audio_latents": A,
+            "total_steps": req.steps,
+            "detail": f"Starting {width}x{height} @ {req.fps:g} fps ({req.seconds:g}s)",
+        })
+
+        cond = self._stage1_encode(req, width, height, emit, check_cancel)
+        video_lat, audio_lat = self._stage2_denoise(req, cond, grid, A, emit, check_cancel)
         del cond
-        self._stage3_decode(video_lat, audio_lat, req.fps, req.output_path)
-        print(f"=== Total end-to-end time: {(time.perf_counter() - t_total) / 60:.2f} min -> {req.output_path} ===")
+        self._stage3_decode(video_lat, audio_lat, req.fps, req.output_path, emit, check_cancel)
+        total_s = time.perf_counter() - t_total
+        print(f"=== Total end-to-end time: {total_s / 60:.2f} min -> {req.output_path} ===")
+        emit({
+            "event": "completed",
+            "stage": 3,
+            "total_seconds": total_s,
+            "output_path": req.output_path,
+            "detail": f"Completed in {total_s / 60:.2f} min",
+        })

@@ -273,7 +273,13 @@ class StreamingQwen35TextEncoder:
         return inputs, separator + len(delimiter)
 
     @torch.inference_mode()
-    def encode(self, prompt: str, groups: list[dict] | None = None) -> torch.Tensor:
+    def encode(
+        self,
+        prompt: str,
+        groups: list[dict] | None = None,
+        progress_cb=None,
+        cancel_check=None,
+    ) -> torch.Tensor:
         """Return [L, 5120] bf16 prompt features on CPU, freeing all Qwen3.5 memory before returning."""
         import accelerate
         from transformers import AutoConfig, AutoProcessor, Qwen3_5Model
@@ -350,10 +356,13 @@ class StreamingQwen35TextEncoder:
                 def __init__(self, hidden: torch.Tensor) -> None:
                     self.hidden = hidden
 
+            total_qwen_layers = feature_layer + 1
             hooks = []
             for idx, layer in enumerate(lm.layers):
                 def _make_pre(i):
                     def _pre(mod, args):
+                        if cancel_check is not None:
+                            cancel_check()
                         reader.load_module_to_device(mod, f"language_model.layers.{i}", self.device)
                     return _pre
 
@@ -361,6 +370,8 @@ class StreamingQwen35TextEncoder:
                     def _post(mod, args, out):
                         reader.release_module(mod)
                         reader.evict_completed_up_to(i)
+                        if progress_cb is not None:
+                            progress_cb(i + 1, total_qwen_layers)
                         if i == feature_layer:
                             h = out[0] if isinstance(out, tuple) else out
                             raise _EarlyStop(h.detach())
