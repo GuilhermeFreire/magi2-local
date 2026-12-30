@@ -278,3 +278,5 @@ class NonExpertRunner:
         self._moe_gpu_ring.clear()
         self._moe_pinned_staging.clear()
         self._moe_staging_slab = None
+        self.pre_adapter.to("cpu")
+        self.post_adapter.to("cpu")

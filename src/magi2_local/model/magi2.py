@@ -554,13 +554,22 @@ class PreAdapter(nn.Module):
         self.audio_embedder = nn.Linear(config.audio_in_channels, self.width, dtype=torch.float32)
         self.rope = FourierRope(config.hidden_size // config.num_heads_q, config.use_multimodal_rope)
 
-    def forward(self, x: torch.Tensor, text: torch.Tensor, modality: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, text: torch.Tensor, modality: torch.Tensor, chunk_tokens: int = 8192) -> torch.Tensor:
         out = torch.zeros(x.shape[0], self.width, dtype=torch.bfloat16, device=x.device)
-        out[modality == TEXT] = self.text_embedder(text.float()).to(out.dtype)
+        text_rows = (modality == TEXT).nonzero().flatten()
+        if text_rows.numel():
+            for start in range(0, text_rows.numel(), chunk_tokens):
+                end = min(start + chunk_tokens, text_rows.numel())
+                out[text_rows[start:end]] = self.text_embedder(text[start:end].float()).to(out.dtype)
         for m, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
             rows = (modality == m).nonzero().flatten()
-            if rows.numel():
-                out[rows] = linear(x[rows, : linear.in_features].float()).to(out.dtype)
+            n_rows = rows.numel()
+            if n_rows == 0:
+                continue
+            for start in range(0, n_rows, chunk_tokens):
+                end = min(start + chunk_tokens, n_rows)
+                r_chunk = rows[start:end]
+                out[r_chunk] = linear(x[r_chunk, : linear.in_features].float()).to(out.dtype)
         return out
 
 

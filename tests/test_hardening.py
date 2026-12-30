@@ -25,7 +25,7 @@ from magi2_local.kernels.ops import (
 )
 from magi2_local.kernels.sparse_attn import sparse_attention_with_sinks_and_gate_bhsd
 from magi2_local.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
-from magi2_local.model.magi2 import MultiHeadMoE, PostAdapter
+from magi2_local.model.magi2 import MultiHeadMoE, PostAdapter, PreAdapter
 from magi2_local.pipeline.references import parse_groups
 from magi2_local.pipeline.runner import GenerationRequest, save_video
 from magi2_local.pipeline.step_cache import StepCacheConfig, StepVelocityCache
@@ -159,9 +159,19 @@ def test_chunked_post_adapter_and_route_parity() -> None:
                              expert_intermediate_size=128, shared_expert_intermediate_size=128,
                              modality_specific_expert_intermediate_size=128, split_merge_intermediate_size=256),
     )
+    pre = PreAdapter(cfg).to(dev).eval()
+    x_lat = torch.randn((50, 64), dtype=torch.float32, device=dev)
+    txt = torch.randn((10, 128), dtype=torch.bfloat16, device=dev)
+    mod = torch.cat([torch.zeros(30, dtype=torch.long), torch.ones(10, dtype=torch.long), torch.full((10,), 2, dtype=torch.long)]).to(dev)
+    with torch.no_grad():
+        p_full_pre = pre(x_lat, txt, mod, chunk_tokens=1000)
+        p_chunk_pre = pre(x_lat, txt, mod, chunk_tokens=7)
+    assert (p_full_pre.float() - p_chunk_pre.float()).abs().max().item() <= 2e-3, (
+        f"PreAdapter chunk mismatch: {(p_full_pre - p_chunk_pre).abs().max()}"
+    )
+
     post = PostAdapter(cfg).to(dev).eval()
     x = torch.randn((50, 4 * 256), dtype=torch.bfloat16, device=dev)
-    mod = torch.cat([torch.zeros(30, dtype=torch.long), torch.ones(10, dtype=torch.long), torch.full((10,), 2, dtype=torch.long)]).to(dev)
     with torch.no_grad():
         y_full = post(x, mod, chunk_tokens=1000)
         y_chunk = post(x, mod, chunk_tokens=7)
