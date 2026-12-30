@@ -83,7 +83,7 @@ Because 482B NVFP4 streaming reads `243 GiB` (`260.9 GB`) of routed MoE experts 
 
 | Requirement | Minimum | Recommended |
 | --- | --- | --- |
-| **OS** | Linux (`x86_64`) with `gcc` and kernel `5.10+` (`O_DIRECT`; `io_uring` preferred) | Ubuntu 22.04 / 24.04 (kernel `6.1+`) |
+| **OS** | Any `x86_64` glibc Linux distro with `gcc`, Linux kernel headers (`<linux/io_uring.h>`), and kernel `5.10+` (`O_DIRECT` filesystem) | Any modern Linux distro (Arch, Fedora, Debian, Ubuntu, openSUSE, NixOS, etc.) on kernel `6.1+` with `io_uring` enabled |
 | **GPU** | NVIDIA Ampere/Ada/Blackwell GPU with **16 GiB VRAM** (BF16 + cuDNN 9 SDPA, for 480p/540p) | **RTX 4090 (24 GiB, SM89)** or RTX 5090 (32 GiB) |
 | **System RAM** | **32 GB RAM** (use `--non-expert-ram-gb 8` to stream more non-experts from SSD) | **64 GB DDR5 RAM** (`--non-expert-ram-gb 24`) |
 | **NVMe Storage** | **~340 GB** steady-state (`~620 GB` peak during download + repack, or `~360 GB` peak if repacking with `--delete-src-shards`) | **1× or 2× PCIe Gen4 NVMe SSDs** with **700 GB+** free |
