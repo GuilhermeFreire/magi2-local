@@ -169,11 +169,12 @@ def save_video(path: str, frames: np.ndarray, fps: float, audio=None, sample_rat
         cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0"]
         if audio is not None:
             wav = os.path.join(tmp, "audio.wav")
-            sf.write(wav, audio, sample_rate)
+            sf.write(wav, audio, sample_rate, subtype="FLOAT")
             cmd += ["-i", f"file:{wav}"]
         cmd += ["-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-bf", "0"]
         if audio is not None:
-            cmd += ["-c:a", "aac", "-shortest"]
+            cmd += ["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-shortest"]
+        cmd += ["-movflags", "+faststart"]
         staged = os.path.join(tmp, "video.mp4")
         # Stream frame-by-frame to ffmpeg stdin so we never duplicate the full uncompressed video in RAM!
         proc = subprocess.Popen(cmd + [staged], stdin=subprocess.PIPE, stderr=subprocess.PIPE)
