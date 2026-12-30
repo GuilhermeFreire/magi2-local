@@ -1,3 +1,9 @@
+# Adapted from SandAI-org/MAGI-2 (inference/pipeline/data_proxy.py).
+# Copyright (c) 2026 SandAI. All Rights Reserved.
+# Modifications Copyright (c) 2026 Guilherme Freire.
+#
+# Governed by the MAGI Model Community License Agreement v1.0 in licenses/MAGI-Community-License.txt.
+
 """Single-GPU MAGI-2 token sequence builder (video, audio, text, references + 4-axis multimodal RoPE coords).
 
 Adapted cleanly from `SandAI-org/MAGI-2/inference/pipeline/data_proxy.py` with single-GPU execution.

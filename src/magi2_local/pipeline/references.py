@@ -1,6 +1,8 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
+# Modifications Copyright (c) 2026 Guilherme Freire.
 #
-# Use of this source code is governed by the license in the LICENSE file at the root of this repository.
+# Use of this source code is governed by the MAGI Model Community License Agreement v1.0
+# in licenses/MAGI-Community-License.txt.
 
 """Reference media of a request: parsing, limits and the pixel / waveform preprocessing before the VAEs.
 

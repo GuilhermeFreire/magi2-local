@@ -1,16 +1,18 @@
 # Third-party code
 
-MAGI-2 is licensed under the terms in [LICENSE](LICENSE). Some files are adapted from the projects below; each of them
-names its sources and SandAI's modifications in its header, and the parts that come from these projects remain under
-their licenses.
+Original `magi2-local` engine code is licensed under the MIT License ([LICENSE](LICENSE)).
+
+Files adapted from [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (`src/magi2_local/pipeline/references.py`, `src/magi2_local/pipeline/sequence.py`) remain under the MAGI Model Community License Agreement v1.0 ([licenses/MAGI-Community-License.txt](licenses/MAGI-Community-License.txt)).
+
+The VAE files below are adapted from upstream open-source projects; each names its sources and modifications in its header, and the parts from those projects remain under their respective licenses:
 
 | Files | Source | License |
 | --- | --- | --- |
-| `inference/model/vae2_2.py` | [Wan2.2](https://github.com/Wan-Video/Wan2.2), `wan/modules/vae2_2.py` | Apache 2.0 |
-| `inference/model/turbo_vaed.py` | [Turbo-VAED](https://github.com/hustvl/Turbo-VAED), `autoencoder_kl_turbo_vaed.py`, and [diffusers](https://github.com/huggingface/diffusers), `autoencoder_kl_ltx.py`, `autoencoder_kl_wan.py` | Apache 2.0 |
-| `inference/model/ear_vae.py` | [εar-VAE](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE), `model/ear_vae.py`, `model/autoencoders.py`, `model/transformer.py`, from [stable-audio-tools](https://github.com/Stability-AI/stable-audio-tools), partly from [x-transformers](https://github.com/lucidrains/x-transformers); `SnakeBeta` from [BigVGAN](https://github.com/NVIDIA/BigVGAN); the weight-normalized convolutions of [descript-audio-codec](https://github.com/descriptinc/descript-audio-codec) (`dac.nn.layers`) | Apache 2.0 (εar-VAE); MIT (stable-audio-tools, x-transformers, BigVGAN, descript-audio-codec) |
+| `src/magi2_local/pipeline/vae2_2.py` | [Wan2.2](https://github.com/Wan-Video/Wan2.2), `wan/modules/vae2_2.py` | Apache 2.0 |
+| `src/magi2_local/pipeline/turbo_vaed.py` | [Turbo-VAED](https://github.com/hustvl/Turbo-VAED), `autoencoder_kl_turbo_vaed.py`, and [diffusers](https://github.com/huggingface/diffusers), `autoencoder_kl_ltx.py`, `autoencoder_kl_wan.py` | Apache 2.0 |
+| `src/magi2_local/pipeline/ear_vae.py` | [εar-VAE](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE), `model/ear_vae.py`, `model/autoencoders.py`, `model/transformer.py`, from [stable-audio-tools](https://github.com/Stability-AI/stable-audio-tools), partly from [x-transformers](https://github.com/lucidrains/x-transformers); `SnakeBeta` from [BigVGAN](https://github.com/NVIDIA/BigVGAN); the weight-normalized convolutions of [descript-audio-codec](https://github.com/descriptinc/descript-audio-codec) (`dac.nn.layers`) | Apache 2.0 (εar-VAE); MIT (stable-audio-tools, x-transformers, BigVGAN, descript-audio-codec) |
 
-The Apache License 2.0 is in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt). The MIT licenses follow.
+The Apache License 2.0 text is included in [NOTICE](NOTICE). The MIT licenses follow.
 
 ## stable-audio-tools
 
