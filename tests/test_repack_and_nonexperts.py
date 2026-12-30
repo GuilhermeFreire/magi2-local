@@ -11,8 +11,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from magi2_4090.io_engine.non_experts import NonExpertRunner
-from magi2_4090.io_engine.shard_format import (
+from magi2_local.io_engine.non_experts import NonExpertRunner
+from magi2_local.io_engine.shard_format import (
     D_EXPERT,
     D_HEAD,
     EXPERTS_PER_HEAD,
@@ -20,10 +20,10 @@ from magi2_4090.io_engine.shard_format import (
     NVMeStoreManifest,
     slice_head_nvfp4,
 )
-from magi2_4090.io_engine.streamer import AsyncHeadStreamer
-from magi2_4090.kernels.nvfp4 import quantize_bf16_to_nvfp4, unpack_nvfp4_linear
-from magi2_4090.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
-from magi2_4090.model.magi2 import Magi2Transformer
+from magi2_local.io_engine.streamer import AsyncHeadStreamer
+from magi2_local.kernels.nvfp4 import quantize_bf16_to_nvfp4, unpack_nvfp4_linear
+from magi2_local.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
+from magi2_local.model.magi2 import Magi2Transformer
 import tools.repack_nvme as repacker
 
 
@@ -63,7 +63,7 @@ def test_repack_real_dims_one_part():
         repacker.write_odirect_aligned(out_f, [gu_q, gu_s_lin, dn_q, dn_s_lin])
         assert out_f.stat().st_size == HEAD_BYTES_NVFP4
 
-        from magi2_4090.io_engine.shard_format import HeadLocation
+        from magi2_local.io_engine.shard_format import HeadLocation
 
         manifest = NVMeStoreManifest(
             drive_dirs=[td],
@@ -148,7 +148,7 @@ def test_non_expert_runner_ram_and_ssd_modes():
         # Also verify RAM-pinned consecutive dense layers have ZERO cross-stream overwrite race
         runner_ram = NonExpertRunner(cfg, ne_dir, device="cuda", ram_budget_gib=1.0)
         assert len(runner_ram._ram_layers) == 4
-        from magi2_4090.model.magi2 import ForwardContext
+        from magi2_local.model.magi2 import ForwardContext
         S = 128
         x = torch.randn((S, 4 * 256), dtype=torch.bfloat16, device="cuda")
         modality = torch.zeros(S, dtype=torch.long, device="cuda")

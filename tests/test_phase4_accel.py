@@ -5,12 +5,12 @@ from __future__ import annotations
 import math
 import torch
 
-from magi2_4090.kernels.ops import attention_with_sinks_and_gate_bhsd
-from magi2_4090.kernels.sparse_attn import (
+from magi2_local.kernels.ops import attention_with_sinks_and_gate_bhsd
+from magi2_local.kernels.sparse_attn import (
     SparseAttnConfig,
     sparse_attention_with_sinks_and_gate_bhsd,
 )
-from magi2_4090.pipeline.step_cache import StepCacheConfig, StepVelocityCache, _log_snr
+from magi2_local.pipeline.step_cache import StepCacheConfig, StepVelocityCache, _log_snr
 
 
 def test_step_cache() -> None:

@@ -21,7 +21,7 @@ from .shard_format import NVMeStoreManifest, slice_head_nvfp4
 
 
 def _user_cache_dir() -> Path:
-    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "magi2_4090"
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "magi2-local"
     try:
         base.mkdir(parents=True, exist_ok=True)
         os.chmod(base, 0o700)
@@ -31,7 +31,7 @@ def _user_cache_dir() -> Path:
         probe.unlink()
         return base
     except OSError:
-        fallback = Path(tempfile.gettempdir()) / f"magi2_4090_{os.getuid()}"
+        fallback = Path(tempfile.gettempdir()) / f"magi2_local_{os.getuid()}"
         fallback.mkdir(parents=True, exist_ok=True)
         os.chmod(fallback, 0o700)
         return fallback

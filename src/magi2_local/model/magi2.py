@@ -19,9 +19,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from magi2_4090.io_engine.streamer import AsyncHeadStreamer
-from magi2_4090.kernels.moe_grouped import MoEScratchpad, run_moe_head_bf16, run_moe_head_nvfp4
-from magi2_4090.kernels.ops import (
+from magi2_local.io_engine.streamer import AsyncHeadStreamer
+from magi2_local.kernels.moe_grouped import MoEScratchpad, run_moe_head_bf16, run_moe_head_nvfp4
+from magi2_local.kernels.ops import (
     attention_with_sinks,
     attention_with_sinks_and_gate_bhsd,
     mhc_post_fused,
@@ -31,7 +31,7 @@ from magi2_4090.kernels.ops import (
     swiglu7_fused,
     v_perm_to_bhsd,
 )
-from magi2_4090.kernels.sparse_attn import SparseAttnConfig, sparse_attention_with_sinks_and_gate_bhsd
+from magi2_local.kernels.sparse_attn import SparseAttnConfig, sparse_attention_with_sinks_and_gate_bhsd
 
 from .config import Magi2ModelConfig, MoEConfig
 

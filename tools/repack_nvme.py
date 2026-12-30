@@ -24,7 +24,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from magi2_4090.io_engine.shard_format import (
+from magi2_local.io_engine.shard_format import (
     D_EXPERT,
     D_HEAD,
     DN_Q_BYTES,
@@ -36,7 +36,7 @@ from magi2_4090.io_engine.shard_format import (
     NUM_MOE_HEADS,
     NVMeStoreManifest,
 )
-from magi2_4090.kernels.nvfp4 import unswizzle_cute_scales
+from magi2_local.kernels.nvfp4 import unswizzle_cute_scales
 
 
 def _write_all_odirect(fd: int, buf: memoryview) -> None:

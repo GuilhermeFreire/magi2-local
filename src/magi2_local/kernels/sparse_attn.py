@@ -17,8 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
-from magi2_4090.kernels import ensure_writable_triton_cache
-from magi2_4090.kernels.ops import _sink_gate_perm_kernel
+from magi2_local.kernels import ensure_writable_triton_cache
+from magi2_local.kernels.ops import _sink_gate_perm_kernel
 
 ensure_writable_triton_cache()
 

@@ -11,11 +11,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from magi2_4090.io_engine.shard_format import HeadLocation, NVMeStoreManifest
-from magi2_4090.io_engine.streamer import NVMeIOEngine
-from magi2_4090.kernels.moe_grouped import moe_gather_reduce
-from magi2_4090.kernels.nvfp4 import unswizzle_cute_scales
-from magi2_4090.kernels.ops import (
+from magi2_local.io_engine.shard_format import HeadLocation, NVMeStoreManifest
+from magi2_local.io_engine.streamer import NVMeIOEngine
+from magi2_local.kernels.moe_grouped import moe_gather_reduce
+from magi2_local.kernels.nvfp4 import unswizzle_cute_scales
+from magi2_local.kernels.ops import (
     attention_with_sinks_and_gate_bhsd,
     mhc_post_fused,
     mhc_pre_fused,
@@ -23,13 +23,13 @@ from magi2_4090.kernels.ops import (
     rms_norm_fused,
     v_perm_to_bhsd,
 )
-from magi2_4090.kernels.sparse_attn import sparse_attention_with_sinks_and_gate_bhsd
-from magi2_4090.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
-from magi2_4090.model.magi2 import MultiHeadMoE, PostAdapter
-from magi2_4090.pipeline.references import parse_groups
-from magi2_4090.pipeline.runner import GenerationRequest, save_video
-from magi2_4090.pipeline.step_cache import StepCacheConfig, StepVelocityCache
-from magi2_4090.pipeline.text_encoder import _ShardWeightReader
+from magi2_local.kernels.sparse_attn import sparse_attention_with_sinks_and_gate_bhsd
+from magi2_local.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
+from magi2_local.model.magi2 import MultiHeadMoE, PostAdapter
+from magi2_local.pipeline.references import parse_groups
+from magi2_local.pipeline.runner import GenerationRequest, save_video
+from magi2_local.pipeline.step_cache import StepCacheConfig, StepVelocityCache
+from magi2_local.pipeline.text_encoder import _ShardWeightReader
 import tools.repack_nvme as repacker
 
 

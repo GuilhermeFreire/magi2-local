@@ -21,8 +21,8 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
-from magi2_4090.model.config import Magi2ModelConfig
-from magi2_4090.model.magi2 import PostAdapter, PreAdapter, TransformerLayer
+from magi2_local.model.config import Magi2ModelConfig
+from magi2_local.model.magi2 import PostAdapter, PreAdapter, TransformerLayer
 
 
 def _mem_available_gib() -> float:

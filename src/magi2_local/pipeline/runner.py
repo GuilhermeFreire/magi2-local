@@ -19,13 +19,13 @@ import soundfile as sf
 import torch
 from PIL import Image
 
-from magi2_4090.io_engine.non_experts import NonExpertRunner
-from magi2_4090.io_engine.shard_format import NVMeStoreManifest
-from magi2_4090.io_engine.streamer import AsyncHeadStreamer
-from magi2_4090.kernels.moe_grouped import MoEScratchpad
-from magi2_4090.kernels.sparse_attn import SparseAttnConfig
-from magi2_4090.model.config import Magi2ModelConfig
-from magi2_4090.model.magi2 import ForwardContext
+from magi2_local.io_engine.non_experts import NonExpertRunner
+from magi2_local.io_engine.shard_format import NVMeStoreManifest
+from magi2_local.io_engine.streamer import AsyncHeadStreamer
+from magi2_local.kernels.moe_grouped import MoEScratchpad
+from magi2_local.kernels.sparse_attn import SparseAttnConfig
+from magi2_local.model.config import Magi2ModelConfig
+from magi2_local.model.magi2 import ForwardContext
 
 from .ear_vae import AudioVAE
 from .references import (
@@ -350,7 +350,7 @@ class Magi2RTX4090Runner:
 
             if req.cache_mode != "dense" or req.attn_mode != "dense":
                 print(
-                    f"[stage 2] Phase 4 accelerations active | cache={req.cache_mode} "
+                    f"[stage 2] Accelerations active | cache={req.cache_mode} "
                     f"(skip {sorted(step_cache.skip_set)}) | attn={req.attn_mode}"
                 )
 

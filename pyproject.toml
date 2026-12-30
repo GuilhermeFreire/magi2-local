@@ -1,5 +1,5 @@
 [project]
-name = "magi2-4090"
+name = "magi2-local"
 version = "0.1.0"
 description = "High-throughput RTX 4090 single-GPU inference engine for Sand AI MAGI-2 with 1/2-NVMe io_uring O_DIRECT streaming"
 readme = "README.md"
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.scripts]
-magi2-4090 = "magi2_4090.pipeline.cli:main"
+magi2-local = "magi2_local.pipeline.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -31,4 +31,4 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"magi2_4090.io_engine" = ["_nvme_io.c"]
+"magi2_local.io_engine" = ["_nvme_io.c"]

@@ -11,7 +11,7 @@ from typing import Callable, Optional
 
 import torch
 
-from magi2_4090.model.magi2 import AUDIO, TEXT, VIDEO
+from magi2_local.model.magi2 import AUDIO, TEXT, VIDEO
 
 from .references import REFERENCE_VIDEO_FPS
 

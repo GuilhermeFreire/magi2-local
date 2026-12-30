@@ -7,17 +7,17 @@ import time
 import torch
 import torch.nn.functional as F
 
-from magi2_4090.kernels.moe_grouped import MoEScratchpad, _run_grouped_chunk
-from magi2_4090.kernels.nvfp4 import unpack_nvfp4_linear
-from magi2_4090.kernels.ops import (
+from magi2_local.kernels.moe_grouped import MoEScratchpad, _run_grouped_chunk
+from magi2_local.kernels.nvfp4 import unpack_nvfp4_linear
+from magi2_local.kernels.ops import (
     attention_with_sinks,
     mhc_post_fused,
     mhc_pre_fused,
     rms_norm_fused,
     swiglu7_fused,
 )
-from magi2_4090.model.config import Magi2ModelConfig
-from magi2_4090.model.magi2 import ForwardContext, TransformerLayer, apply_rope
+from magi2_local.model.config import Magi2ModelConfig
+from magi2_local.model.magi2 import ForwardContext, TransformerLayer, apply_rope
 
 
 def timed(fn):

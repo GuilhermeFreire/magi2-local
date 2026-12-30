@@ -13,19 +13,19 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from magi2_4090.io_engine.shard_format import HeadLocation, NVMeStoreManifest
-from magi2_4090.io_engine.streamer import AsyncHeadStreamer, NVMeIOEngine
-from magi2_4090.kernels.moe_grouped import MoEScratchpad, run_moe_head_bf16, run_moe_head_nvfp4
-from magi2_4090.kernels.nvfp4 import quantize_bf16_to_nvfp4, unpack_nvfp4_linear, unswizzle_cute_scales
-from magi2_4090.kernels.ops import (
+from magi2_local.io_engine.shard_format import HeadLocation, NVMeStoreManifest
+from magi2_local.io_engine.streamer import AsyncHeadStreamer, NVMeIOEngine
+from magi2_local.kernels.moe_grouped import MoEScratchpad, run_moe_head_bf16, run_moe_head_nvfp4
+from magi2_local.kernels.nvfp4 import quantize_bf16_to_nvfp4, unpack_nvfp4_linear, unswizzle_cute_scales
+from magi2_local.kernels.ops import (
     attention_with_sinks,
     mhc_post_fused,
     mhc_pre_fused,
     rms_norm_fused,
     swiglu7_fused,
 )
-from magi2_4090.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
-from magi2_4090.model.magi2 import Magi2Transformer
+from magi2_local.model.config import MHCConfig, Magi2ModelConfig, MoEConfig
+from magi2_local.model.magi2 import Magi2Transformer
 
 
 def _check_close(name: str, got: torch.Tensor, ref: torch.Tensor, min_cos: float = 0.9999, max_rel_l2: float = 0.01):
@@ -300,7 +300,7 @@ def test_io_engine_and_full_model_streaming():
                 fpath.write_bytes(data)
 
         # Monkey-patch tiny slice function for this 1/1024th scale test
-        import magi2_4090.io_engine.streamer as st_mod
+        import magi2_local.io_engine.streamer as st_mod
 
         orig_slice = st_mod.slice_head_nvfp4
 

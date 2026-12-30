@@ -24,16 +24,16 @@ Upstream [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) is a multi-
 | Component / Improvement | Impact | Source / Provenance |
 | --- | --- | --- |
 | **NVFP4 Routed MoE + Exact BF16 Non-Experts** (`277.8 GiB` vs `898.8 GiB`) | `3.24×` smaller weights while keeping all 784 sensitive tensors (`split_linear`, `Attention`, `mHC` hyper-connections, `shared_expert`, routers, dense boundary layers `[0, 1, 38, 39]`) in exact BF16/FP32 (`cos > 0.9965`, `SNR > 21.6 dB`) | **Community checkpoint**: [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) |
-| **1- or 2-SSD Striped `io_uring O_DIRECT` Flat Shards (`.m2nvme`)** | Streams 4 KiB-aligned, offline-unswizzled `432 MiB` MoE heads directly into CUDA pinned host ring buffers at **`14.69 GB/s`** (2× NVMe) with **zero OS page-cache thrashing** | **Inspired by** [`MiniMax-AI/MiniMax-M4`](https://github.com/MiniMax-AI/MiniMax-M4) (`MFlashKV` NVMe offloading) & [`RBA-MAGI-2`](https://github.com/AI4AI-for-Anything/RBA-fast-magi-2) (`nvme_64g`); **built from scratch** in C ([`_nvme_io.c`](src/magi2_4090/io_engine/_nvme_io.c)) + Python ([`repack_nvme.py`](tools/repack_nvme.py), [`shard_format.py`](src/magi2_4090/io_engine/shard_format.py)) |
-| **3-Stage Async Overlap Pipeline (`NVMe \|\| PCIe H2D \|\| GPU Compute`)** | Deep NVMe lookahead (`12` heads), non-blocking CUDA event polling, and pre-compute H2D kickoff hide storage latency completely (**`0.00s` NVMe wait** across `4.17 TB` streamed per 16-step clip) | **Original systems engineering & profiling** ([`streamer.py`](src/magi2_4090/io_engine/streamer.py)) |
-| **Coalesced `tl.interleave` Triton NVFP4 Unpack (`888.4 GB/s`) + Native `torch._grouped_mm` (`125 TFLOPS`)** | Replaces upstream's 4,096-iteration Python MoE loop; `5.5×` faster on Ada (`SM89`) than a fused Triton W4A16 GEMM (`22.9 TFLOPS`) and `7.1×` faster than strided unpack (`124 GB/s`) | **Original experimentation & microbenchmarking** ([`nvfp4.py`](src/magi2_4090/kernels/nvfp4.py), [`moe_grouped.py`](src/magi2_4090/kernels/moe_grouped.py)) |
-| **Zero-Atomic Deterministic `moe_gather_reduce` + Zero-Sync Grouped Dispatch + FP32 `bmm` Router** | Eliminates PyTorch `index_add_` bottleneck (`518 ms → 5.9 ms/layer`, **`88×` faster**), removes per-chunk GPU→CPU sync stalls (`576 → 36` syncs/step), and speeds up routing `4.5×` (`61.3 → 13.5 ms/layer`) | **Original profiling & Triton kernel work** ([`moe_grouped.py`](src/magi2_4090/kernels/moe_grouped.py), [`magi2.py`](src/magi2_4090/model/magi2.py), [`profile_layer.py`](benchmarks/profile_layer.py)) |
-| **cuDNN 9 GQA (`64:8`) LSE Attention + Fused QK-Norm/RoPE/Sink-Gate/mHC + Chunked Long-Seq Ops** | Zero `flash-attn` build dependency; exact FP32 log-sum-exp (`lse`) attention sinks at `154–158 TFLOPS`; fused Triton QK-Norm+RoPE, 4-stream Sinkhorn `mHC`, and tiled `D=24576` RMSNorm; 64-bit offsets + chunked `HyperConnection`/`DenseMLP`/`PostAdapter`/`route` prevent OOM on 720p+ sequences | **Original SM89 Triton kernel work** ([`ops.py`](src/magi2_4090/kernels/ops.py), [`magi2.py`](src/magi2_4090/model/magi2.py)) |
-| **Budget-Aware `NonExpertRunner` (RAM-Pinned + Pinned-Staged Async SSD Double-Buffering)** | Fits all `34.8 GiB` of BF16/FP32 non-experts into just `3.73 GiB` VRAM (1 dense + 2 MoE templates) and any user-configured Host RAM budget (safe ceiling auto-sized from `MemAvailable`) | **Original systems engineering** ([`non_experts.py`](src/magi2_4090/io_engine/non_experts.py)) |
-| **Layer-Streamed Exact BF16 `Qwen3.5-27B` with Per-Shard `mmap` Eviction** | Runs the full `55.6 GB` exact BF16 text + multimodal reference encoder in **`2.37 GiB` VRAM** and **`3.64 GiB` Host RSS** (`22–26s`), freeing to `0 MiB` before denoising | **Inspired by** `RBA-MAGI-2`'s zero-spike Qwen streaming concept; **built from scratch** with per-layer shard eviction + `POSIX_FADV_DONTNEED` ([`text_encoder.py`](src/magi2_4090/pipeline/text_encoder.py)) |
-| **Opt-In SM89 Triton Block-Sparse Attention (`Sol-Attn` for `64:8` GQA + Exact LSE Sinks)** | Hits **`0.94×` of cuDNN 9 SASS at 100% density** (`rel_l2=0.00012`) and **`2.15×–2.45×` faster at 720p**, while unconditionally keeping all audio, text, and reference tokens 100% dense | **Inspired by** [`NVlabs/Sana` (`sol-engine/models/minimax_h3/RTX4090`)](https://github.com/NVlabs/Sana/tree/sol-engine/models/minimax_h3/RTX4090); **built from scratch** for SM89 GQA 64:8 + LSE sinks ([`sparse_attn.py`](src/magi2_4090/kernels/sparse_attn.py)) |
-| **Opt-In Log-SNR Velocity Step Caching (`s5`, `s8_safe`, `s8`)** | Skips 5 or 8 redundant mid/late denoising steps using damped log-SNR $\lambda(t)$ 1st-order extrapolation (`< 50 MiB` VRAM, `0 GB` NVMe I/O on skipped steps → **`1.93×` faster end-to-end**) | **Inspired by** `RBA-MAGI-2`'s `{5,6,8,9,10,12,13,14}` log-SNR schedule & `NVlabs/Sana`'s `teacache.py`; **implemented from scratch** in velocity space ([`step_cache.py`](src/magi2_4090/pipeline/step_cache.py)) |
-| **Strict 3-Stage Lifecycle + Hardened Local Execution** | Safe `torch.load(..., weights_only=True)` for both VAEs, native PyTorch SDPA in `EAR-VAE`, eager `Wan2.2_VAE`, strict manifest/index path confinement, sandboxed FFmpeg (`-protocol_whitelist file`, timeouts, frame/duration caps), and memory-safe C `io_uring` error/EOF handling | **Original hardening & engineering** ([`runner.py`](src/magi2_4090/pipeline/runner.py), [`ear_vae.py`](src/magi2_4090/pipeline/ear_vae.py), [`vae2_2.py`](src/magi2_4090/pipeline/vae2_2.py), [`references.py`](src/magi2_4090/pipeline/references.py)) |
+| **1- or 2-SSD Striped `io_uring O_DIRECT` Flat Shards (`.m2nvme`)** | Streams 4 KiB-aligned, offline-unswizzled `432 MiB` MoE heads directly into CUDA pinned host ring buffers at **`14.69 GB/s`** (2× NVMe) with **zero OS page-cache thrashing** | **Inspired by** [`MiniMax-AI/MiniMax-M4`](https://github.com/MiniMax-AI/MiniMax-M4) (`MFlashKV` NVMe offloading) & [`RBA-MAGI-2`](https://github.com/AI4AI-for-Anything/RBA-fast-magi-2) (`nvme_64g`); **built from scratch** in C ([`_nvme_io.c`](src/magi2_local/io_engine/_nvme_io.c)) + Python ([`repack_nvme.py`](tools/repack_nvme.py), [`shard_format.py`](src/magi2_local/io_engine/shard_format.py)) |
+| **3-Stage Async Overlap Pipeline (`NVMe \|\| PCIe H2D \|\| GPU Compute`)** | Deep NVMe lookahead (`12` heads), non-blocking CUDA event polling, and pre-compute H2D kickoff hide storage latency completely (**`0.00s` NVMe wait** across `4.17 TB` streamed per 16-step clip) | **Original systems engineering & profiling** ([`streamer.py`](src/magi2_local/io_engine/streamer.py)) |
+| **Coalesced `tl.interleave` Triton NVFP4 Unpack (`888.4 GB/s`) + Native `torch._grouped_mm` (`125 TFLOPS`)** | Replaces upstream's 4,096-iteration Python MoE loop; `5.5×` faster on Ada (`SM89`) than a fused Triton W4A16 GEMM (`22.9 TFLOPS`) and `7.1×` faster than strided unpack (`124 GB/s`) | **Original experimentation & microbenchmarking** ([`nvfp4.py`](src/magi2_local/kernels/nvfp4.py), [`moe_grouped.py`](src/magi2_local/kernels/moe_grouped.py)) |
+| **Zero-Atomic Deterministic `moe_gather_reduce` + Zero-Sync Grouped Dispatch + FP32 `bmm` Router** | Eliminates PyTorch `index_add_` bottleneck (`518 ms → 5.9 ms/layer`, **`88×` faster**), removes per-chunk GPU→CPU sync stalls (`576 → 36` syncs/step), and speeds up routing `4.5×` (`61.3 → 13.5 ms/layer`) | **Original profiling & Triton kernel work** ([`moe_grouped.py`](src/magi2_local/kernels/moe_grouped.py), [`magi2.py`](src/magi2_local/model/magi2.py), [`profile_layer.py`](benchmarks/profile_layer.py)) |
+| **cuDNN 9 GQA (`64:8`) LSE Attention + Fused QK-Norm/RoPE/Sink-Gate/mHC + Chunked Long-Seq Ops** | Zero `flash-attn` build dependency; exact FP32 log-sum-exp (`lse`) attention sinks at `154–158 TFLOPS`; fused Triton QK-Norm+RoPE, 4-stream Sinkhorn `mHC`, and tiled `D=24576` RMSNorm; 64-bit offsets + chunked `HyperConnection`/`DenseMLP`/`PostAdapter`/`route` prevent OOM on 720p+ sequences | **Original SM89 Triton kernel work** ([`ops.py`](src/magi2_local/kernels/ops.py), [`magi2.py`](src/magi2_local/model/magi2.py)) |
+| **Budget-Aware `NonExpertRunner` (RAM-Pinned + Pinned-Staged Async SSD Double-Buffering)** | Fits all `34.8 GiB` of BF16/FP32 non-experts into just `3.73 GiB` VRAM (1 dense + 2 MoE templates) and any user-configured Host RAM budget (safe ceiling auto-sized from `MemAvailable`) | **Original systems engineering** ([`non_experts.py`](src/magi2_local/io_engine/non_experts.py)) |
+| **Layer-Streamed Exact BF16 `Qwen3.5-27B` with Per-Shard `mmap` Eviction** | Runs the full `55.6 GB` exact BF16 text + multimodal reference encoder in **`2.37 GiB` VRAM** and **`3.64 GiB` Host RSS** (`22–26s`), freeing to `0 MiB` before denoising | **Inspired by** `RBA-MAGI-2`'s zero-spike Qwen streaming concept; **built from scratch** with per-layer shard eviction + `POSIX_FADV_DONTNEED` ([`text_encoder.py`](src/magi2_local/pipeline/text_encoder.py)) |
+| **Opt-In SM89 Triton Block-Sparse Attention (`Sol-Attn` for `64:8` GQA + Exact LSE Sinks)** | Hits **`0.94×` of cuDNN 9 SASS at 100% density** (`rel_l2=0.00012`) and **`2.15×–2.45×` faster at 720p**, while unconditionally keeping all audio, text, and reference tokens 100% dense | **Inspired by** [`NVlabs/Sana` (`sol-engine/models/minimax_h3/RTX4090`)](https://github.com/NVlabs/Sana/tree/sol-engine/models/minimax_h3/RTX4090); **built from scratch** for SM89 GQA 64:8 + LSE sinks ([`sparse_attn.py`](src/magi2_local/kernels/sparse_attn.py)) |
+| **Opt-In Log-SNR Velocity Step Caching (`s5`, `s8_safe`, `s8`)** | Skips 5 or 8 redundant mid/late denoising steps using damped log-SNR $\lambda(t)$ 1st-order extrapolation (`< 50 MiB` VRAM, `0 GB` NVMe I/O on skipped steps → **`1.93×` faster end-to-end**) | **Inspired by** `RBA-MAGI-2`'s `{5,6,8,9,10,12,13,14}` log-SNR schedule & `NVlabs/Sana`'s `teacache.py`; **implemented from scratch** in velocity space ([`step_cache.py`](src/magi2_local/pipeline/step_cache.py)) |
+| **Strict 3-Stage Lifecycle + Hardened Local Execution** | Safe `torch.load(..., weights_only=True)` for both VAEs, native PyTorch SDPA in `EAR-VAE`, eager `Wan2.2_VAE`, strict manifest/index path confinement, sandboxed FFmpeg (`-protocol_whitelist file`, timeouts, frame/duration caps), and memory-safe C `io_uring` error/EOF handling | **Original hardening & engineering** ([`runner.py`](src/magi2_local/pipeline/runner.py), [`ear_vae.py`](src/magi2_local/pipeline/ear_vae.py), [`vae2_2.py`](src/magi2_local/pipeline/vae2_2.py), [`references.py`](src/magi2_local/pipeline/references.py)) |
 
 ---
 
@@ -104,7 +104,7 @@ uv pip install --python .venv/bin/python torch torchvision --index-url https://d
 uv pip install --python .venv/bin/python -e .
 ```
 
-*(On first run, `_nvme_io.c` is compiled atomically via `gcc` into `~/.cache/magi2_4090/` keyed by source SHA-256.)*
+*(On first run, `_nvme_io.c` is compiled atomically via `gcc` into `~/.cache/magi2-local/` keyed by source SHA-256.)*
 
 #### 2. Download Checkpoints (~338 GiB total)
 Downloads `DAGroup-PKU/RBA-MAGI-2-NVFP4`, exact BF16 `Qwen/Qwen3.5-27B`, `sand-ai/MAGI-2-TurboVAED`, `Wan-AI/Wan2.2-TI2V-5B` (`Wan2.2_VAE.pth`), and `earlab/EAR_VAE` with resumable `hf-xet` transfers (optional `--*-rev` flags allow pinning exact Hugging Face commit SHAs):
@@ -136,7 +136,7 @@ PYTHONPATH=src .venv/bin/python tools/repack_nvme.py \
 
 **Exact 16-Step Dense (highest fidelity, ~10.7 min @ 540p 5s):**
 ```bash
-PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/magi2-4090 \
+PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/magi2-local \
     --nvme-dir /mnt/ssd0/magi2_nvme \
     --ckpt-root /path/to/magi2_ckpt \
     --prompt "A red fox running across fresh snow at sunrise, crisp crunching footsteps in the cold morning air." \
@@ -147,7 +147,7 @@ PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/magi2-4090 \
 
 **Fast Mode (~5.5 min @ 540p 5s, ~2× faster with near-dense quality):**
 ```bash
-PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/magi2-4090 \
+PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/magi2-local \
     --nvme-dir /mnt/ssd0/magi2_nvme \
     --ckpt-root /path/to/magi2_ckpt \
     --prompt-file path/to/prompt.txt \
@@ -158,7 +158,7 @@ PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/magi2-4090 \
     --output outputs/clip_fast.mp4
 ```
 
-**Key CLI flags** ([`cli.py`](src/magi2_4090/pipeline/cli.py)):
+**Key CLI flags** ([`cli.py`](src/magi2_local/pipeline/cli.py)):
 - `--image`: first-frame image for Image-to-Video (I2V).
 - `--reference-groups`: JSON list of multimodal references (`image_path` / `video_path` / `audio_path`) for Reference-to-Video (R2V).
 - `--resolution {480p,540p,720p}`, `--aspect-ratio {16:9,9:16,4:3,3:4,1:1,21:9}`, `--seconds`, `--fps {12.5,25.0}`.
@@ -179,9 +179,9 @@ PYTHONPATH=src:. .venv/bin/python tests/test_hardening.py
 ## Codebase Breakdown (From Scratch vs. Adapted)
 
 - **Written from scratch (~70% of codebase)**:
-  - Native C `io_uring` / `pread` `O_DIRECT` engine & 3-stage async streamer: [`src/magi2_4090/io_engine/`](src/magi2_4090/io_engine/) (`_nvme_io.c`, `shard_format.py`, `streamer.py`, `non_experts.py`)
-  - All SM89 Triton GPU kernels: [`src/magi2_4090/kernels/`](src/magi2_4090/kernels/) (`nvfp4.py`, `ops.py`, `moe_grouped.py`, `sparse_attn.py`)
-  - Single-GPU streaming `Magi2Transformer`: [`src/magi2_4090/model/`](src/magi2_4090/model/) (`config.py`, `magi2.py`)
+  - Native C `io_uring` / `pread` `O_DIRECT` engine & 3-stage async streamer: [`src/magi2_local/io_engine/`](src/magi2_local/io_engine/) (`_nvme_io.c`, `shard_format.py`, `streamer.py`, `non_experts.py`)
+  - All SM89 Triton GPU kernels: [`src/magi2_local/kernels/`](src/magi2_local/kernels/) (`nvfp4.py`, `ops.py`, `moe_grouped.py`, `sparse_attn.py`)
+  - Single-GPU streaming `Magi2Transformer`: [`src/magi2_local/model/`](src/magi2_local/model/) (`config.py`, `magi2.py`)
   - 3-stage runner, CLI, log-SNR velocity step cache, and layer-streaming `Qwen3.5-27B` weight reader: `runner.py`, `cli.py`, `step_cache.py`, `text_encoder.py`
   - Repacker, downloader, parity/hardening test suites, and hardware microbenchmarks: [`tools/`](tools/), [`tests/`](tests/), [`benchmarks/`](benchmarks/)
 - **Adapted from [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (~30% of codebase)** to guarantee exact latent/prompt/media compatibility:
