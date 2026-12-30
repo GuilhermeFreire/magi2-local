@@ -176,19 +176,6 @@ PYTHONPATH=src:. .venv/bin/python tests/test_hardening.py
 
 ---
 
-## Codebase Breakdown (From Scratch vs. Adapted)
-
-- **Written from scratch (~70% of codebase)**:
-  - Native C `io_uring` / `pread` `O_DIRECT` engine & 3-stage async streamer: [`src/magi2_local/io_engine/`](src/magi2_local/io_engine/) (`_nvme_io.c`, `shard_format.py`, `streamer.py`, `non_experts.py`)
-  - All SM89 Triton GPU kernels: [`src/magi2_local/kernels/`](src/magi2_local/kernels/) (`nvfp4.py`, `ops.py`, `moe_grouped.py`, `sparse_attn.py`)
-  - Single-GPU streaming `Magi2Transformer`: [`src/magi2_local/model/`](src/magi2_local/model/) (`config.py`, `magi2.py`)
-  - 3-stage runner, CLI, log-SNR velocity step cache, and layer-streaming `Qwen3.5-27B` weight reader: `runner.py`, `cli.py`, `step_cache.py`, `text_encoder.py`
-  - Repacker, downloader, parity/hardening test suites, and hardware microbenchmarks: [`tools/`](tools/), [`tests/`](tests/), [`benchmarks/`](benchmarks/)
-- **Adapted from [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) (~30% of codebase)** to guarantee exact latent/prompt/media compatibility:
-  - Video & audio VAEs (`turbo_vaed.py`, `vae2_2.py`, `ear_vae.py`), multimodal coordinate/sequence builder (`sequence.py`), reference media loaders (`references.py`), and the verbatim `Qwen3.5-27B` chat-template rules in `text_encoder.py`.
-
----
-
 ## Technical Notes & Benchmarks
 
 - [01 — Research Notes & Roofline Analysis](docs/01_research_notes.md)
@@ -200,5 +187,5 @@ PYTHONPATH=src:. .venv/bin/python tests/test_hardening.py
 
 ## License & Attribution
 
-- Adapted model/VAE/pipeline components originate from [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2); see [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+- Components adapted from [`SandAI-org/MAGI-2`](https://github.com/SandAI-org/MAGI-2) for exact latent, prompt, and media compatibility — specifically [`turbo_vaed.py`](src/magi2_local/pipeline/turbo_vaed.py), [`vae2_2.py`](src/magi2_local/pipeline/vae2_2.py), [`ear_vae.py`](src/magi2_local/pipeline/ear_vae.py), [`sequence.py`](src/magi2_local/pipeline/sequence.py), [`references.py`](src/magi2_local/pipeline/references.py), and the verbatim `Qwen3.5-27B` chat-template rules in [`text_encoder.py`](src/magi2_local/pipeline/text_encoder.py) — are governed by [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 - MAGI-2 model weights and derivatives (including [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4)) are governed by Sand AI's **MAGI Model Community License Agreement v1.0** (non-commercial use only without a separate commercial license).
