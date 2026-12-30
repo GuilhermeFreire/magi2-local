@@ -5,9 +5,10 @@ All 784 non-expert tensors of DAGroup-PKU/RBA-MAGI-2-NVFP4 total 34.81 GiB (exac
   - 4 dense mm_layers (0, 1, 38, 39):      ~2.51 GB each (~10.04 GB total)
   - 36 MoE non-expert layers (2..37):      ~0.744 GB each (~26.80 GB total)
 
-NonExpertRunner pins as many layers in host RAM as fit within `ram_budget_gib` (coordinated with
-the NVMe streamer's pinned memory budget) and streams any remaining MoE layers asynchronously
-into a 2-slot pinned host staging ring -> 2-slot GPU ring for true non-blocking PCIe DMA!
+NonExpertRunner caches as many layers in regular pageable host RAM as fit within `ram_budget_gib`
+(avoiding PyTorch's CachingHostAllocator ~1.9x power-of-2 pinned-memory bloat and Linux unevictable
+OOM kills) and stages every MoE layer through a single compact 2-slot flat pinned host buffer
+(~1.4 GiB total) -> 2-slot GPU ring for true non-blocking PCIe DMA!
 """
 
 from __future__ import annotations
@@ -78,15 +79,17 @@ class NonExpertRunner:
         self.device = torch.device(device)
         self.moe_set: Set[int] = set(cfg.moe_config.moe_layers)
 
-        # Auto-size safe pinned RAM budget (`MemAvailable` already reflects AsyncHeadStreamer's pinned ring)
+        # Auto-size safe RAM cache budget (`MemAvailable` already reflects AsyncHeadStreamer's pinned ring).
+        # Reserve ~10 GiB headroom (OS + 2 GiB flat pinned staging + PyTorch runtime + 720p activations).
         avail = _mem_available_gib()
-        safe_ceiling = max(0.0, min(36.0, avail - 10.0))
+        min_headroom_gib = 10.0
+        safe_ceiling = max(0.0, min(36.0, avail - min_headroom_gib))
         if ram_budget_gib is None:
             ram_budget_gib = max(0.0, min(36.0, avail * 0.55 - 8.0))
         else:
             if ram_budget_gib < 0.0:
                 raise ValueError(f"ram_budget_gib must be >= 0, got {ram_budget_gib}")
-            if ram_budget_gib > safe_ceiling and ram_budget_gib > 0.0 and avail > 8.0:
+            if ram_budget_gib > safe_ceiling and ram_budget_gib > 0.0:
                 print(
                     f"[NonExpertRunner] Clamping requested {ram_budget_gib:.1f} GiB -> "
                     f"{safe_ceiling:.1f} GiB safe ceiling (MemAvailable={avail:.1f} GiB, "
@@ -124,32 +127,35 @@ class NonExpertRunner:
         self._moe_h2d_events = [torch.cuda.Event(), torch.cuda.Event()]
         self._moe_comp_events = [torch.cuda.Event(), torch.cuda.Event()]
 
-        # Pin as many layers in host RAM as fit within ram_budget_gib (prioritizing dense layers first!)
+        # Allocate a single flat 2-slot pinned staging slab for MoE non-experts (~1.4 GiB logical -> 2 GiB slab,
+        # zero per-tensor power-of-2 bloat!) BEFORE caching pageable RAM layers so MemAvailable reflects it.
+        self._moe_staging_slab, self._moe_pinned_staging = self._alloc_flat_pinned_staging(self.moe_layer, num_slots=2)
+
+        # Cache as many layers in pageable host RAM as fit within ram_budget_gib AND live MemAvailable floor
+        # (prioritizing dense layers first, never locking dozens of GiB in unevictable cudaHostAlloc!).
         self._ram_layers: Dict[int, Dict[str, torch.Tensor]] = {}
         budget_bytes = int(ram_budget_gib * (1024**3))
         used_bytes = 0
+        hard_avail_floor_gib = 8.0
         priority_order = [i for i in range(cfg.num_layers) if i not in self.moe_set] + list(cfg.moe_config.moe_layers)
         for layer_idx in priority_order:
             fpath = self.ne_dir / f"layer_{layer_idx:02d}.safetensors"
             fsize = fpath.stat().st_size
-            if used_bytes + fsize <= budget_bytes:
-                prefix = f"block.layers.{layer_idx}."
-                self._ram_layers[layer_idx] = _load_layer_file(fpath, prefix, pin=True)
-                used_bytes += fsize
+            if used_bytes + fsize > budget_bytes:
+                continue
+            live_avail_gib = _mem_available_gib()
+            if live_avail_gib - (fsize / (1024**3)) < hard_avail_floor_gib:
+                break
+            prefix = f"block.layers.{layer_idx}."
+            self._ram_layers[layer_idx] = _load_layer_file(fpath, prefix, pin=False)
+            used_bytes += fsize
 
-        # Allocate 2-slot pinned host staging ring ONLY if any MoE layers stream from SSD (~1.39 GiB total),
-        # so SSD-streamed MoE non-experts perform true asynchronous PCIe DMA with zero CPU stall!
-        has_ssd_moe = any(L not in self._ram_layers for L in self.moe_set)
-        self._moe_pinned_staging: Optional[list[Dict[str, torch.Tensor]]] = (
-            [self._alloc_template_pinned(self.moe_layer) for _ in range(2)] if has_ssd_moe else None
-        )
-
-        # Background SSD reader thread for any non-expert layers not pinned in RAM
+        # Background SSD reader thread for any non-expert layers not cached in RAM
         self._pool = ThreadPoolExecutor(max_workers=2)
         self._inflight_ssd: Dict[int, Future[Dict[str, torch.Tensor]]] = {}
         print(
-            f"[NonExpertRunner] Pinned {len(self._ram_layers)}/{cfg.num_layers} layers in RAM "
-            f"({used_bytes / (1024**3):.2f} GiB / {ram_budget_gib:.1f} GiB budget); "
+            f"[NonExpertRunner] Cached {len(self._ram_layers)}/{cfg.num_layers} layers in RAM "
+            f"({used_bytes / (1024**3):.2f} GiB / {ram_budget_gib:.1f} GiB budget, MemAvail={_mem_available_gib():.1f} GiB); "
             f"{cfg.num_layers - len(self._ram_layers)} layers stream asynchronously from SSD."
         )
 
@@ -161,12 +167,32 @@ class NonExpertRunner:
         return gpu
 
     @staticmethod
-    def _alloc_template_pinned(mod: nn.Module) -> Dict[str, torch.Tensor]:
-        pinned: Dict[str, torch.Tensor] = {}
+    def _alloc_flat_pinned_staging(
+        mod: nn.Module, num_slots: int = 2
+    ) -> tuple[torch.Tensor, list[Dict[str, torch.Tensor]]]:
+        """Allocate `num_slots` MoE non-expert staging dicts from ONE flat pinned uint8 slab (zero per-tensor bloat)."""
+        specs: list[tuple[str, torch.Size, torch.dtype, int]] = []
+        slot_bytes = 0
         for name, t in [*mod.named_parameters(), *mod.named_buffers()]:
-            if t is not None:
-                pinned[name] = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-        return pinned
+            if t is None:
+                continue
+            nbytes = t.numel() * t.element_size()
+            # 64-byte alignment per tensor
+            slot_bytes = (slot_bytes + 63) & ~63
+            specs.append((name, t.shape, t.dtype, slot_bytes))
+            slot_bytes += nbytes
+        slot_bytes = (slot_bytes + 4095) & ~4095
+        slab = torch.empty(max(1, slot_bytes * num_slots), dtype=torch.uint8, pin_memory=True)
+        slots: list[Dict[str, torch.Tensor]] = []
+        for s in range(num_slots):
+            base = s * slot_bytes
+            d: Dict[str, torch.Tensor] = {}
+            for name, shape, dtype, off in specs:
+                nbytes = int(torch.empty(0, dtype=dtype).element_size()) * int(torch.Size(shape).numel())
+                view = slab[base + off : base + off + nbytes].view(dtype).view(shape)
+                d[name] = view
+            slots.append(d)
+        return slab, slots
 
     @staticmethod
     def _bind(mod: nn.Module, tensors: Dict[str, torch.Tensor]) -> None:
@@ -200,21 +226,17 @@ class NonExpertRunner:
             extra = sorted(set(host.keys()) - self._moe_expected_keys)
             raise KeyError(f"MoE layer {layer_idx} non-expert key mismatch: missing={missing}, extra={extra}")
 
-        if layer_idx in self._ram_layers:
-            src_host = host
-        else:
-            assert self._moe_pinned_staging is not None
-            # Wait for previous H2D from this staging slot before refilling it
-            self._moe_h2d_events[slot].synchronize()
-            staged = self._moe_pinned_staging[slot]
-            for name, h in host.items():
-                staged[name].copy_(h)
-            src_host = staged
+        # Stage pageable CPU tensors (whether RAM-cached or SSD-streamed) into our flat 2-slot pinned
+        # staging slab so PCIe H2D is always true asynchronous DMA with zero per-tensor pinned RAM bloat.
+        self._moe_h2d_events[slot].synchronize()
+        staged = self._moe_pinned_staging[slot]
+        for name, h in host.items():
+            staged[name].copy_(h)
 
         gpu = self._moe_gpu_ring[slot]
         with torch.cuda.stream(self._h2d_stream):
             self._h2d_stream.wait_event(self._moe_comp_events[slot])
-            for name, h in src_host.items():
+            for name, h in staged.items():
                 gpu[name].copy_(h, non_blocking=True)
             self._moe_h2d_events[slot].record(self._h2d_stream)
 
@@ -242,8 +264,8 @@ class NonExpertRunner:
             for name, h in host.items():
                 self._dense_gpu[name].copy_(h, non_blocking=True)
         cur.wait_stream(self._h2d_stream)
-        if layer_idx not in self._ram_layers:
-            self._h2d_stream.synchronize()
+        # Host dense weights are pageable CPU memory; wait for H2D before host buffer could be freed.
+        self._h2d_stream.synchronize()
         self._bind(self.dense_layer, self._dense_gpu)
         self.dense_layer.layer_idx = layer_idx
         return self.dense_layer
@@ -254,6 +276,5 @@ class NonExpertRunner:
         self._ram_layers.clear()
         self._dense_gpu.clear()
         self._moe_gpu_ring.clear()
-        if self._moe_pinned_staging is not None:
-            self._moe_pinned_staging.clear()
-            self._moe_pinned_staging = None
+        self._moe_pinned_staging.clear()
+        self._moe_staging_slab = None
