@@ -471,12 +471,6 @@ class Magi2RTX4090Runner:
                 valid: int,
             ) -> torch.Tensor:
                 check_cancel()
-                non_experts.pre_adapter.to(dev)
-                rope = non_experts.pre_adapter.rope(coords)
-                hidden = non_experts.pre_adapter(x, text, modality)
-                hidden[:, : time_features.shape[-1]] = time_features.to(hidden.dtype)
-                non_experts.pre_adapter.to("cpu")
-
                 ctx = ForwardContext(
                     modality,
                     valid,
@@ -485,7 +479,14 @@ class Magi2RTX4090Runner:
                     num_layers=self.cfg.num_layers,
                     sparse_cfg=sparse_cfg,
                 )
-                hidden = hidden[ctx.perm]
+                # Permute tiny [S, 64] inputs before PreAdapter so hidden [S, 24576] (~5 GiB at 720p R2V)
+                # is produced directly in modality-sorted order with ZERO hidden[ctx.perm] copy!
+                modality_p = modality[ctx.perm]
+                non_experts.pre_adapter.to(dev)
+                rope = non_experts.pre_adapter.rope(coords)
+                hidden = non_experts.pre_adapter(x[ctx.perm], text, modality_p)
+                hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
+                non_experts.pre_adapter.to("cpu")
                 schedule_cursor = [0]
 
                 # Prime NVMe prefetch ring before Layer 0!
@@ -531,6 +532,8 @@ class Magi2RTX4090Runner:
                     else:
                         mod = non_experts.load_dense_layer(layer_idx)
                         hidden = mod(hidden, rope, ctx)
+                        if (layer_idx + 1) in moe_set or (layer_idx + 1) >= self.cfg.num_layers:
+                            non_experts.release_dense_gpu()
 
                     emit({
                         "event": "stage2_layer",
@@ -546,11 +549,12 @@ class Magi2RTX4090Runner:
                         "peak_vram_gib": (torch.cuda.max_memory_allocated(dev) / (1024**3)) if torch.cuda.is_available() else 0.0,
                     })
 
-                hidden = hidden[ctx.inv_perm]
+                # Run PostAdapter directly on permuted hidden (~5 GiB) and unpermute the tiny [S, 64] output!
                 non_experts.post_adapter.to(dev)
-                out = non_experts.post_adapter(hidden, modality)
+                out_p = non_experts.post_adapter(hidden, modality_p)
+                del hidden
                 non_experts.post_adapter.to("cpu")
-                return out
+                return out_p[ctx.inv_perm]
 
             video = sample_noise((1, 48, *grid), seed=req.seed, stream="base_video", device=dev)[0]
             audio = sample_noise((1, audio_len, 64), seed=req.seed, stream="base_audio", device=dev)[0]

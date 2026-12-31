@@ -180,6 +180,7 @@ def rms_norm_fused(
     sizes: list[int],
     eps: float = 1e-6,
     out_dtype: Optional[torch.dtype] = None,
+    in_place: bool = False,
 ) -> torch.Tensor:
     """Fused RMSNorm supporting 2D [S, D] and 3D [S, H, D] with optional 3-modality weights."""
     target_dtype = out_dtype or x.dtype
@@ -196,7 +197,10 @@ def rms_norm_fused(
         eff_s1 = sizes[1] if len(sizes) >= 2 else 0
 
     N_rows = x_2d.shape[0]
-    y_2d = torch.empty((N_rows, D), dtype=target_dtype, device=x.device)
+    if in_place and target_dtype == x_2d.dtype:
+        y_2d = x_2d
+    else:
+        y_2d = torch.empty((N_rows, D), dtype=target_dtype, device=x.device)
     if N_rows == 0:
         return y_2d.view(orig_shape)
 

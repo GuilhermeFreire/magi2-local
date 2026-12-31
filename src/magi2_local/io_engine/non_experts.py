@@ -117,10 +117,16 @@ class NonExpertRunner:
         self.pre_adapter.load_state_dict(pre_sd, strict=True)
         self.post_adapter.load_state_dict(post_sd, strict=True)
 
-        # Allocate reusable GPU buffers for 1 dense layer and 2 double-buffered MoE layers
-        self._dense_gpu: Dict[str, torch.Tensor] = self._alloc_template_gpu(self.dense_layer)
+        # Allocate 2 double-buffered MoE templates on GPU; dense layer GPU buffer (~1.73 GiB) is
+        # allocated lazily only while dense boundary layers [0,1] / [38,39] run and released during MoE layers!
+        self._dense_specs: list[tuple[str, torch.Size, torch.dtype]] = [
+            (name, t.shape, t.dtype)
+            for name, t in [*self.dense_layer.named_parameters(), *self.dense_layer.named_buffers()]
+            if t is not None
+        ]
+        self._dense_gpu: Dict[str, torch.Tensor] = {}
         self._moe_gpu_ring = [self._alloc_template_gpu(self.moe_layer) for _ in range(2)]
-        self._dense_expected_keys = set(self._dense_gpu.keys())
+        self._dense_expected_keys = {name for name, _, _ in self._dense_specs}
         self._moe_expected_keys = set(self._moe_gpu_ring[0].keys())
 
         self._h2d_stream = torch.cuda.Stream(device=self.device)
@@ -257,6 +263,12 @@ class NonExpertRunner:
             extra = sorted(set(host.keys()) - self._dense_expected_keys)
             raise KeyError(f"Dense layer {layer_idx} key mismatch: missing={missing}, extra={extra}")
 
+        if not self._dense_gpu:
+            self._dense_gpu = {
+                name: torch.empty(shape, dtype=dtype, device=self.device)
+                for name, shape, dtype in self._dense_specs
+            }
+
         cur = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self._h2d_stream):
             # Do not overwrite _dense_gpu while the previous dense layer is still executing on `cur`!
@@ -270,11 +282,23 @@ class NonExpertRunner:
         self.dense_layer.layer_idx = layer_idx
         return self.dense_layer
 
+    def release_dense_gpu(self) -> None:
+        """Free the ~1.73 GiB dense-layer GPU buffer during MoE layers so 720p R2V has extra VRAM headroom."""
+        if not self._dense_gpu:
+            return
+        torch.cuda.current_stream(self.device).synchronize()
+        cpu_stubs = {
+            name: torch.empty(0, dtype=dtype, device="cpu")
+            for name, _, dtype in self._dense_specs
+        }
+        self._bind(self.dense_layer, cpu_stubs)
+        self._dense_gpu.clear()
+
     def close(self) -> None:
         self._pool.shutdown(wait=True)
         self._inflight_ssd.clear()
         self._ram_layers.clear()
-        self._dense_gpu.clear()
+        self.release_dense_gpu()
         self._moe_gpu_ring.clear()
         self._moe_pinned_staging.clear()
         self._moe_staging_slab = None

@@ -70,8 +70,8 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(num_modality * dim, dtype=torch.float32))
 
-    def forward(self, x: torch.Tensor, sizes: list[int]) -> torch.Tensor:
-        return rms_norm_fused(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
+    def forward(self, x: torch.Tensor, sizes: list[int], *, in_place: bool = False) -> torch.Tensor:
+        return rms_norm_fused(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype, in_place=in_place)
 
 
 class GroupedLinear(nn.Module):
@@ -120,6 +120,22 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
+    def _grouped_slice_linear(
+        self, x: torch.Tensor, sizes: list[int], row_start: int, row_end: int
+    ) -> torch.Tensor:
+        """Project `x` through rows `[row_start:row_end]` of `self.linear_qkv.weight` without materializing full QKV."""
+        out_dim = row_end - row_start
+        if self.linear_qkv.num_modality == 1:
+            return F.linear(x, self.linear_qkv.weight[row_start:row_end])
+        w = self.linear_qkv.weight.view(
+            self.linear_qkv.num_modality, self.linear_qkv.out_features, self.linear_qkv.in_features
+        )[:, row_start:row_end, :]
+        out = x.new_empty(x.shape[0], out_dim)
+        for i, (rows, out_rows) in enumerate(zip(x.split(sizes), out.split(sizes))):
+            if rows.shape[0]:
+                torch.mm(rows, w[i].t(), out=out_rows)
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -128,9 +144,10 @@ class Attention(nn.Module):
         *,
         layer_idx: int = 0,
         chunk_tokens: int = 8192,
+        in_place_norm: bool = False,
     ) -> torch.Tensor:
         H, G, D = self.num_heads_q, self.num_heads_kv, self.head_dim
-        x = self.pre_norm(x, ctx.sizes)
+        x = self.pre_norm(x, ctx.sizes, in_place=in_place_norm)
         # Chunk FP32 gate projection to avoid a multi-GiB x.float() buffer on 100K+ token 720p R2V sequences
         S = x.shape[0]
         if S <= chunk_tokens:
@@ -153,18 +170,23 @@ class Attention(nn.Module):
                         g[offset + start : offset + end] = F.linear(x[offset + start : offset + end].float(), wg[m])
                     offset += sz
 
-        qkv = self.linear_qkv(x, ctx.sizes)
-        del x
-        q_raw, k_raw, v_raw = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
-
-        q_bhsd = qk_norm_rope_to_bhsd(
-            q_raw, self.q_norm.weight, rope, ctx.inv_perm, ctx.sizes, H, D, ctx.valid, self.q_norm.eps
-        )
+        # Project K, V, then Q separately and free `x` before allocating `q_bhsd` to cut ~2.5 GiB peak VRAM!
+        k_raw = self._grouped_slice_linear(x, ctx.sizes, self.q_size, self.q_size + self.kv_size)
         k_bhsd = qk_norm_rope_to_bhsd(
             k_raw, self.k_norm.weight, rope, ctx.inv_perm, ctx.sizes, G, D, ctx.valid, self.k_norm.eps
         )
+        del k_raw
+
+        v_raw = self._grouped_slice_linear(x, ctx.sizes, self.q_size + self.kv_size, self.q_size + 2 * self.kv_size)
         v_bhsd = v_perm_to_bhsd(v_raw, ctx.inv_perm, G, D, ctx.valid)
-        del qkv, q_raw, k_raw, v_raw
+        del v_raw
+
+        q_raw = self._grouped_slice_linear(x, ctx.sizes, 0, self.q_size)
+        del x
+        q_bhsd = qk_norm_rope_to_bhsd(
+            q_raw, self.q_norm.weight, rope, ctx.inv_perm, ctx.sizes, H, D, ctx.valid, self.q_norm.eps
+        )
+        del q_raw
 
         if ctx.sparse_cfg is not None and ctx.sparse_cfg.use_sparse(layer_idx, ctx.num_layers, ctx.step_idx, ctx.valid):
             out_gated = sparse_attention_with_sinks_and_gate_bhsd(
@@ -192,8 +214,8 @@ class DenseMLP(nn.Module):
         self.gate_up_proj = GroupedLinear(hidden, 2 * intermediate, num_modality)
         self.down_proj = GroupedLinear(intermediate, hidden, num_modality)
 
-    def forward(self, x: torch.Tensor, ctx: ForwardContext, chunk_tokens: int = 8192) -> torch.Tensor:
-        x = self.pre_norm(x, ctx.sizes)
+    def forward(self, x: torch.Tensor, ctx: ForwardContext, chunk_tokens: int = 8192, *, in_place_norm: bool = False) -> torch.Tensor:
+        x = self.pre_norm(x, ctx.sizes, in_place=in_place_norm)
         S = x.shape[0]
         if S <= chunk_tokens:
             gu = self.gate_up_proj(x, ctx.sizes)
@@ -394,8 +416,9 @@ class MoELayer(nn.Module):
         schedule_cursor: Optional[List[int]] = None,
         nvme_lookahead: int = 4,
         chunk_tokens: int = 8192,
+        in_place_norm: bool = False,
     ) -> torch.Tensor:
-        x = self.pre_norm(x, ctx.sizes)
+        x = self.pre_norm(x, ctx.sizes, in_place=in_place_norm)
         split_x = self.split_linear(x)
         moe_out = self.moe_mlp(
             split_x,
@@ -559,9 +582,10 @@ class TransformerLayer(nn.Module):
 
         t0 = time.perf_counter() if profile is not None else 0.0
         h_post, h_res, inp = self.mhc_attn.pre(s, ctx)
-        attn_out = self.attention(inp, rope, ctx, layer_idx=self.layer_idx)
+        attn_out = self.attention(inp, rope, ctx, layer_idx=self.layer_idx, in_place_norm=True)
+        del inp
         s = HyperConnection.post(s, attn_out, h_post, h_res)
-        del attn_out, inp
+        del attn_out
         if profile is not None:
             torch.cuda.synchronize()
             profile["attn_s"] = profile.get("attn_s", 0.0) + (time.perf_counter() - t0)
@@ -577,11 +601,13 @@ class TransformerLayer(nn.Module):
                 schedule=schedule,
                 schedule_cursor=schedule_cursor,
                 nvme_lookahead=nvme_lookahead,
+                in_place_norm=True,
             )
         else:
-            mlp_out = self.mlp(inp, ctx)
+            mlp_out = self.mlp(inp, ctx, in_place_norm=True)
+        del inp
         s = HyperConnection.post(s, mlp_out, h_post, h_res)
-        del mlp_out, inp
+        del mlp_out
         if profile is not None:
             torch.cuda.synchronize()
             key = "moe_s" if self.is_moe else "dense_mlp_s"
