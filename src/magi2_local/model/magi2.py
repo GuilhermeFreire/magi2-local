@@ -120,11 +120,41 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
-    def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext, *, layer_idx: int = 0) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: torch.Tensor,
+        ctx: ForwardContext,
+        *,
+        layer_idx: int = 0,
+        chunk_tokens: int = 8192,
+    ) -> torch.Tensor:
         H, G, D = self.num_heads_q, self.num_heads_kv, self.head_dim
         x = self.pre_norm(x, ctx.sizes)
-        g = self.linear_g(x.float(), ctx.sizes)
+        # Chunk FP32 gate projection to avoid a multi-GiB x.float() buffer on 100K+ token 720p R2V sequences
+        S = x.shape[0]
+        if S <= chunk_tokens:
+            g = self.linear_g(x.float(), ctx.sizes)
+        else:
+            g = torch.empty((S, self.num_heads_q), dtype=torch.float32, device=x.device)
+            if self.linear_g.num_modality == 1:
+                wg = self.linear_g.weight
+                for start in range(0, S, chunk_tokens):
+                    end = min(start + chunk_tokens, S)
+                    g[start:end] = F.linear(x[start:end].float(), wg)
+            else:
+                wg = self.linear_g.weight.view(self.linear_g.num_modality, self.num_heads_q, self.linear_g.in_features)
+                offset = 0
+                for m, sz in enumerate(ctx.sizes):
+                    if sz == 0:
+                        continue
+                    for start in range(0, sz, chunk_tokens):
+                        end = min(start + chunk_tokens, sz)
+                        g[offset + start : offset + end] = F.linear(x[offset + start : offset + end].float(), wg[m])
+                    offset += sz
+
         qkv = self.linear_qkv(x, ctx.sizes)
+        del x
         q_raw, k_raw, v_raw = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=1)
 
         q_bhsd = qk_norm_rope_to_bhsd(
@@ -363,21 +393,68 @@ class MoELayer(nn.Module):
         schedule: Optional[List[Tuple[int, int]]] = None,
         schedule_cursor: Optional[List[int]] = None,
         nvme_lookahead: int = 4,
+        chunk_tokens: int = 8192,
     ) -> torch.Tensor:
         x = self.pre_norm(x, ctx.sizes)
-        routed = self.merge_linear(
-            self.moe_mlp(
-                self.split_linear(x),
-                streamer=streamer,
-                scratch=scratch,
-                schedule=schedule,
-                schedule_cursor=schedule_cursor,
-                nvme_lookahead=nvme_lookahead,
-            )
+        split_x = self.split_linear(x)
+        moe_out = self.moe_mlp(
+            split_x,
+            streamer=streamer,
+            scratch=scratch,
+            schedule=schedule,
+            schedule_cursor=schedule_cursor,
+            nvme_lookahead=nvme_lookahead,
         )
-        shared = self.shared_down_proj(swiglu7_fused(self.shared_gate_up_proj(x)))
-        specific = swiglu7_fused(self.modality_gate_up_proj(x, ctx.sizes))
-        return routed + (shared + self.modality_down_proj(specific, ctx.sizes))
+        del split_x
+        routed = self.merge_linear(moe_out)
+        del moe_out
+
+        # Accumulate shared & modality-specific SwiGLU experts in chunks directly into `routed`
+        # so 100K+ token 720p R2V sequences avoid ~5 GiB of simultaneous BF16 intermediates.
+        S = x.shape[0]
+        if S <= chunk_tokens:
+            shared = self.shared_down_proj(swiglu7_fused(self.shared_gate_up_proj(x)))
+            routed.add_(shared)
+            del shared
+            specific = swiglu7_fused(self.modality_gate_up_proj(x, ctx.sizes))
+            routed.add_(self.modality_down_proj(specific, ctx.sizes))
+            del specific, x
+            return routed
+
+        w_sgu = self.shared_gate_up_proj.weight
+        w_sdn = self.shared_down_proj.weight
+        for start in range(0, S, chunk_tokens):
+            end = min(start + chunk_tokens, S)
+            gu = F.linear(x[start:end], w_sgu)
+            hid = swiglu7_fused(gu)
+            del gu
+            routed[start:end].add_(F.linear(hid, w_sdn))
+            del hid
+
+        w_mgu = self.modality_gate_up_proj.weight.view(
+            self.modality_gate_up_proj.num_modality,
+            self.modality_gate_up_proj.out_features,
+            self.modality_gate_up_proj.in_features,
+        )
+        w_mdn = self.modality_down_proj.weight.view(
+            self.modality_down_proj.num_modality,
+            self.modality_down_proj.out_features,
+            self.modality_down_proj.in_features,
+        )
+        offset = 0
+        for m, sz in enumerate(ctx.sizes):
+            if sz == 0:
+                continue
+            for start in range(0, sz, chunk_tokens):
+                end = min(start + chunk_tokens, sz)
+                gu = F.linear(x[offset + start : offset + end], w_mgu[m])
+                hid = swiglu7_fused(gu)
+                del gu
+                routed[offset + start : offset + end].add_(F.linear(hid, w_mdn[m]))
+                del hid
+            offset += sz
+        del x
+        return routed
 
 
 class HyperConnection(nn.Module):

@@ -241,9 +241,63 @@ def test_step_cache_non16_and_security_guards() -> None:
     print("  [Step cache cap + path traversal + URL rejection + save_video + CLI validation] PASS")
 
 
+def test_chunked_attention_and_moe_layer_parity() -> None:
+    from magi2_local.model.config import Magi2ModelConfig, MoEConfig, MHCConfig
+    from magi2_local.model.magi2 import Attention, ForwardContext, MoELayer
+
+    torch.manual_seed(7)
+    cfg = Magi2ModelConfig(
+        num_layers=4,
+        hidden_size=256,
+        intermediate_size=512,
+        num_heads_q=8,
+        num_heads_kv=2,
+        head_dim=32,
+        mm_layers=(0, 1, 2, 3),
+        moe_config=MoEConfig(
+            moe_layers=(1, 2),
+            num_heads=4,
+            num_experts=8,
+            top_k=2,
+            expert_intermediate_size=64,
+            split_merge_intermediate_size=256,
+            shared_expert_intermediate_size=128,
+            modality_specific_expert_intermediate_size=128,
+            route_scale=1.0,
+        ),
+        mhc_config=MHCConfig(num_stream=4),
+    )
+    dev = torch.device("cuda")
+    S = 300
+    modality = torch.tensor([0] * 180 + [1] * 70 + [2] * 50, device=dev, dtype=torch.int64)
+    ctx = ForwardContext(modality, S)
+    x = torch.randn((S, 256), device=dev, dtype=torch.bfloat16)
+    rope = torch.randn((S, 32), device=dev, dtype=torch.float32)
+
+    attn = Attention(cfg, num_modality=3).to(dev).eval()
+    for p in attn.parameters():
+        torch.nn.init.normal_(p, std=0.02)
+    with torch.no_grad():
+        y_full = attn(x, rope, ctx, chunk_tokens=1024)
+        y_chunk = attn(x, rope, ctx, chunk_tokens=64)
+    max_diff_attn = (y_full - y_chunk).abs().max().item()
+    assert max_diff_attn <= 1e-3, f"Chunked Attention mismatch: {max_diff_attn}"
+
+    moe = MoELayer(cfg, layer_idx=1, allocate_bf16_experts=True).to(dev).eval()
+    for p in moe.parameters():
+        torch.nn.init.normal_(p, std=0.02)
+    with torch.no_grad():
+        m_full = moe(x, ctx, chunk_tokens=1024)
+        m_chunk = moe(x, ctx, chunk_tokens=64)
+    max_diff_moe = (m_full - m_chunk).abs().max().item()
+    assert max_diff_moe <= 2e-2, f"Chunked MoELayer mismatch: {max_diff_moe}"
+    print(f"  [Chunked Attention (diff={max_diff_attn:.6f}) + MoELayer (diff={max_diff_moe:.6f}) parity] PASS")
+
+
 if __name__ == "__main__":
     test_manifest_and_io_bounds()
     test_triton_noncontiguous_strides_and_tiled_rmsnorm()
     test_chunked_post_adapter_and_route_parity()
     test_step_cache_non16_and_security_guards()
+    test_chunked_attention_and_moe_layer_parity()
     print("\nALL HARDENING REGRESSION TESTS PASSED!")
